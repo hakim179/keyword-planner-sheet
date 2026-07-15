@@ -1,0 +1,25 @@
+.agents/
+.venv/
+__pycache__/
+**/__pycache__/
+**pycache**/
+
+build/
+dist/
+installer-output/
+*.spec
+
+# User credentials and local settings must never enter source control.
+google-ads.yaml
+service-account.json
+oauth-client.json
+settings.json
+*local-backup*
+*.bak
+*.log
+
+.env
+*.env
+Thumbs.db
+.DS_Store
+run_app.bat
