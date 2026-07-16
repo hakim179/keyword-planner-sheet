@@ -10,7 +10,6 @@ from tkinter import messagebox
 
 import customtkinter as ctk
 import gspread
-import yaml
 from google.oauth2.service_account import Credentials
 from google.ads.googleads.client import GoogleAdsClient
 
@@ -22,7 +21,10 @@ from app_paths import (
 )
 from config import CUSTOMER_ID, GEO_TARGETS, LANGUAGES, SPREADSHEET_ID
 from google_ads_oauth import MissingOAuthClientCredentials, NoNewRefreshToken, reauthorize_google_ads
+from google_ads_config import load_google_ads_config
+from google_ads_diagnostics import format_runtime_google_ads_diagnostic
 from setup_wizard import open_setup_wizard
+from service_account_info import get_service_account_email
 from gui import (
     chunk_list,
     diagnostic_message,
@@ -38,15 +40,15 @@ def get_ads_client():
     path = get_google_ads_yaml_path()
     if not path.exists():
         raise FileNotFoundError("Google Ads configuration is missing. Open Setup Wizard.")
+    load_google_ads_config(path)
     return GoogleAdsClient.load_from_storage(str(path))
 
 
 def get_ads_customer_id():
-    """Use the user's saved account ID, retaining the old value for dev compatibility."""
-    path = get_google_ads_yaml_path()
+    """Use the app setting, retaining the old value for dev compatibility."""
     try:
-        values = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        return str(values.get("customer_id") or CUSTOMER_ID).replace("-", "")
+        values = json.loads(get_settings_path().read_text(encoding="utf-8"))
+        return str(values.get("customer_id") or CUSTOMER_ID).replace("-", "").replace(" ", "")
     except Exception:
         return str(CUSTOMER_ID).replace("-", "")
 
@@ -482,6 +484,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
         ctk.CTkLabel(frame, text=label).pack(anchor="w", pady=(0, 5))
         entry = ctk.CTkEntry(frame, textvariable=variable, placeholder_text=placeholder, width=width)
         entry.pack(fill="x")
+        self.enable_entry_clipboard(entry, variable, label)
         return frame, entry
 
     def label_option(self, parent, label, variable, values, width=180):
@@ -533,6 +536,22 @@ class ModernKeywordPlannerApp(ctk.CTk):
             label = ctk.CTkLabel(details, text=text, anchor="w")
             label.pack(fill="x")
             self.dashboard_detail_labels.append(label)
+        service_email = get_service_account_email()
+        service_row = ctk.CTkFrame(quick, fg_color="transparent")
+        service_row.pack(fill="x", padx=18, pady=(0, 12))
+        service_text = (
+            f"Service Account Email: {service_email}"
+            if service_email else
+            "Service Account file is not imported yet. Open Setup Wizard and import service-account.json."
+        )
+        ctk.CTkLabel(service_row, text=service_text, anchor="w").pack(side="left", fill="x", expand=True)
+        if service_email:
+            ctk.CTkButton(
+                service_row,
+                text="Copy",
+                width=72,
+                command=lambda value=service_email: self.copy_service_account_email(value),
+            ).pack(side="left", padx=(10, 0))
         ctk.CTkButton(row, text="Fill Search Volume", height=42, command=lambda: self.show_page("Fill Search Volume")).pack(side="left", padx=(0, 10))
         ctk.CTkButton(row, text="Generate Keyword Ideas", height=42, fg_color="#6d28d9", command=lambda: self.show_page("Generate Keyword Ideas")).pack(side="left", padx=10)
         ctk.CTkButton(row, text="Test Connections", height=42, fg_color="#374151", command=self.test_connections).pack(side="left", padx=10)
@@ -720,7 +739,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
         for col in range(2):
             grid.grid_columnconfigure(col, weight=1)
 
-        self.add_entry_grid(grid, "Default Spreadsheet ID", self.settings_vars["spreadsheet"], "Spreadsheet ID or URL", 0, 0)
+        self.add_entry_grid(grid, "Default Spreadsheet ID", self.settings_vars["spreadsheet"], "Spreadsheet ID or URL", 0, 0, paste_button=True)
         self.add_option_grid(grid, "Default Country", self.settings_vars["country"], list(GEO_TARGETS.keys()), 0, 1)
         self.add_option_grid(grid, "Default Language", self.settings_vars["language"], list(LANGUAGES.keys()), 1, 0)
         self.add_entry_grid(grid, "Default Batch Size", self.settings_vars["batch"], "100", 1, 1)
@@ -732,8 +751,25 @@ class ModernKeywordPlannerApp(ctk.CTk):
         reconnect.pack(side="left", padx=(0, 10))
         self.reconnect_buttons.append(reconnect)
         ctk.CTkButton(settings_actions, text="Open Setup Wizard", fg_color="#374151", command=self.open_ads_setup_wizard).pack(side="left")
+        sheets_account = self.card(frame, "Google Sheets Service Account")
+        sheets_account.grid(row=2, column=0, sticky="ew", pady=8)
+        service_email = get_service_account_email()
+        service_text = (
+            f"Service Account Email: {service_email}"
+            if service_email else
+            "Service Account file is not imported yet. Open Setup Wizard and import service-account.json."
+        )
+        ctk.CTkLabel(sheets_account, text=service_text, justify="left", anchor="w").pack(
+            fill="x", padx=18, pady=(0, 10 if service_email else 18)
+        )
+        if service_email:
+            ctk.CTkButton(
+                sheets_account,
+                text="Copy Service Account Email",
+                command=lambda value=service_email: self.copy_service_account_email(value),
+            ).pack(anchor="w", padx=18, pady=(0, 18))
         diagnostic = self.card(frame, "Google Ads diagnostics")
-        diagnostic.grid(row=2, column=0, sticky="ew", pady=8)
+        diagnostic.grid(row=3, column=0, sticky="ew", pady=8)
         self.ads_diagnostic_label = ctk.CTkLabel(diagnostic, text="", justify="left", anchor="w")
         self.ads_diagnostic_label.pack(fill="x", padx=18, pady=(0, 18))
         self.refresh_ads_diagnostics()
@@ -768,10 +804,21 @@ class ModernKeywordPlannerApp(ctk.CTk):
         self.log("Ready. Dry Run is ON by default for safety.")
         return frame
 
-    def add_entry_grid(self, parent, label, variable, placeholder, row, column):
+    def add_entry_grid(self, parent, label, variable, placeholder, row, column, paste_button=False):
         frame = ctk.CTkFrame(parent, fg_color="transparent")
         ctk.CTkLabel(frame, text=label).pack(anchor="w", pady=(0, 5))
-        ctk.CTkEntry(frame, textvariable=variable, placeholder_text=placeholder).pack(fill="x")
+        entry_row = ctk.CTkFrame(frame, fg_color="transparent")
+        entry_row.pack(fill="x")
+        entry = ctk.CTkEntry(entry_row, textvariable=variable, placeholder_text=placeholder)
+        entry.pack(side="left", fill="x", expand=True)
+        self.enable_entry_clipboard(entry, variable, label)
+        if paste_button:
+            ctk.CTkButton(
+                entry_row,
+                text="Paste",
+                width=72,
+                command=lambda: self.paste_text_field(variable, label, entry),
+            ).pack(side="left", padx=(6, 0))
         frame.grid(row=row, column=column, sticky="ew", padx=7, pady=8)
         return frame
 
@@ -795,13 +842,63 @@ class ModernKeywordPlannerApp(ctk.CTk):
     def handle_paste_for_field(self, target, variable, entry=None):
         try:
             clipboard_value = self.clipboard_get()
-        except Exception:
-            clipboard_value = ""
+        except tk.TclError as error:
+            self._report_clipboard_error(error)
+            return "break"
+
+        clipboard_value = str(clipboard_value).strip()
+        if not clipboard_value:
+            self.log("Clipboard is empty.")
+            return "break"
 
         set_spreadsheet_reference_text(variable, clipboard_value)
-        self.log("Pasted spreadsheet reference from clipboard.")
+        self.log("Pasted into Spreadsheet ID or URL.")
         if entry is not None:
             entry.focus_set()
+            entry.icursor("end")
+        return "break"
+
+    def enable_entry_clipboard(self, entry, variable, label):
+        paste = lambda event: self.paste_text_field(variable, label, entry)
+        entry.bind("<Control-v>", paste)
+        entry.bind("<Control-V>", paste)
+        entry.bind("<Shift-Insert>", paste)
+        entry.bind(
+            "<Button-3>",
+            lambda event: self.show_entry_context_menu(event, variable, label, entry),
+        )
+
+    def paste_text_field(self, variable, label, entry=None):
+        try:
+            value = self.clipboard_get()
+        except tk.TclError as error:
+            self._report_clipboard_error(error)
+            return "break"
+
+        value = str(value).strip()
+        if not value:
+            self.log("Clipboard is empty.")
+            return "break"
+
+        variable.set(value)
+        if entry is not None:
+            entry.focus_set()
+            entry.icursor("end")
+        self.log(f"Pasted into {label}.")
+        return "break"
+
+    def _report_clipboard_error(self, error):
+        message = str(error).lower()
+        if "selection doesn't exist" in message or "selection does not exist" in message:
+            self.log("Clipboard is empty.")
+        else:
+            self.log("Could not read clipboard. Try Ctrl+V.")
+
+    def show_entry_context_menu(self, event, variable, label, entry):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Paste", command=lambda: self.paste_text_field(variable, label, entry))
+        menu.add_command(label="Clear", command=lambda: variable.set(""))
+        menu.tk_popup(event.x_root, event.y_root)
         return "break"
 
     def clear_spreadsheet_reference(self, variable):
@@ -811,7 +908,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(label="Paste", command=lambda: self.handle_paste_for_field(target, variable, event.widget))
         menu.add_command(label="Clear", command=lambda: self.clear_spreadsheet_reference(variable))
-        menu.post(event.x_root, event.y_root)
+        menu.tk_popup(event.x_root, event.y_root)
         return "break"
 
     def refresh_header(self):
@@ -862,6 +959,15 @@ class ModernKeywordPlannerApp(ctk.CTk):
 
     def log_error(self, error, area=None):
         self.log(diagnostic_message(error, area=area))
+
+    def log_keyword_planner_error(self, error, workflow, ads_client=None):
+        self.log(format_runtime_google_ads_diagnostic(
+            error=error,
+            workflow=workflow,
+            customer_id=get_ads_customer_id(),
+            login_customer_id=getattr(ads_client, "login_customer_id", None),
+            config_source=get_google_ads_config_source(),
+        ))
 
     def set_progress(self, value):
         self.after(0, lambda: self.progress_bar.set(max(0, min(1, value))))
@@ -1347,6 +1453,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
                 return
 
         def task():
+            keyword_planner_request = False
             try:
                 self.set_progress(0.05)
                 spreadsheet = get_sheet_client().open_by_key(inputs["spreadsheet_id"])
@@ -1378,7 +1485,9 @@ class ModernKeywordPlannerApp(ctk.CTk):
                 batches = list(chunk_list(unique_keywords, inputs["batch_size"]))
                 for index, batch in enumerate(batches, start=1):
                     self.log(f"Fetching batch {index} of {len(batches)}. Keywords: {len(batch)}")
+                    keyword_planner_request = True
                     metrics.update(get_historical_metrics(ads_client, batch, inputs["country"], inputs["language"]))
+                    keyword_planner_request = False
                     self.set_progress(0.15 + 0.65 * (index / max(1, len(batches))))
 
                 updates = []
@@ -1395,7 +1504,10 @@ class ModernKeywordPlannerApp(ctk.CTk):
             except Exception as error:
                 area = "ads" if "ads_client" in locals() else "sheets"
                 self.last_run_status = "Failed"
-                self.log_error(error, area=area)
+                if area == "ads" and keyword_planner_request:
+                    self.log_keyword_planner_error(error, "Fill Search Volume", ads_client)
+                else:
+                    self.log_error(error, area=area)
                 self.set_progress(0)
 
         self.run_threaded("Running direct range volume fill...", task)
@@ -1507,6 +1619,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
                 return
 
         def task():
+            keyword_planner_request = False
             try:
                 self.set_progress(0.05)
                 spreadsheet = get_sheet_client().open_by_key(inputs["spreadsheet_id"])
@@ -1529,6 +1642,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
                 output_rows = []
                 for index, item in enumerate(seeds, start=1):
                     self.log(f"Fetching ideas for seed {index} of {len(seeds)}: {item['seed']}")
+                    keyword_planner_request = True
                     ideas = get_keyword_ideas(
                         ads_client,
                         item["seed"],
@@ -1536,6 +1650,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
                         inputs["language"],
                         inputs["max_results"],
                     )
+                    keyword_planner_request = False
                     for idea in ideas:
                         output_rows.append([
                             run_id,
@@ -1568,7 +1683,10 @@ class ModernKeywordPlannerApp(ctk.CTk):
             except Exception as error:
                 area = "ads" if "ads_client" in locals() else "sheets"
                 self.last_run_status = "Failed"
-                self.log_error(error, area=area)
+                if area == "ads" and keyword_planner_request:
+                    self.log_keyword_planner_error(error, "Generate Keyword Ideas", ads_client)
+                else:
+                    self.log_error(error, area=area)
                 self.set_progress(0)
 
         self.run_threaded("Running keyword ideas generation...", task)
@@ -1616,6 +1734,11 @@ class ModernKeywordPlannerApp(ctk.CTk):
 
     def clear_logs(self):
         self.log_box.delete("1.0", "end")
+
+    def copy_service_account_email(self, email):
+        self.clipboard_clear()
+        self.clipboard_append(str(email))
+        self.log("Service Account Email copied to clipboard.")
 
     def copy_logs(self):
         text = self.log_box.get("1.0", "end").strip()

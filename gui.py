@@ -12,6 +12,8 @@ from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
 from google.oauth2.service_account import Credentials
 
+from google_ads_diagnostics import format_runtime_google_ads_diagnostic
+
 from config import (
     CUSTOMER_ID,
     GEO_TARGETS,
@@ -139,17 +141,6 @@ def diagnostic_message(error, area=None):
             "Google Ads OAuth client problem: client_id/client_secret in "
             "google-ads.yaml may not match oauth-client.json. Make sure the "
             "refresh token was generated using the same OAuth client."
-        )
-
-    if area == "ads" and (
-        "user_permission_denied" in lower_text
-        or "permission_denied" in lower_text
-        or "access denied" in lower_text
-    ):
-        return (
-            "Google Ads permission problem: the Google account may not have "
-            "access to this Ads account or the customer_id/login_customer_id "
-            "is wrong."
         )
 
     if (
@@ -455,6 +446,15 @@ class KeywordPlannerGui:
     def log_error(self, error, area=None):
         self.log(diagnostic_message(error, area=area))
 
+    def log_keyword_planner_error(self, error, workflow, ads_client=None):
+        self.log(format_runtime_google_ads_diagnostic(
+            error=error,
+            workflow=workflow,
+            customer_id=CUSTOMER_ID,
+            login_customer_id=getattr(ads_client, "login_customer_id", None),
+            config_source="Project google-ads.yaml",
+        ))
+
     def set_busy(self, is_busy):
         state = "disabled" if is_busy else "normal"
         for button in self.buttons:
@@ -625,7 +625,14 @@ class KeywordPlannerGui:
                     self.log(f"Fetching batch {batch_number}. Keywords: {len(batch)}")
                     all_metrics.update(get_historical_metrics(ads_client, batch))
             except Exception as error:
-                self.log_error(error, area="ads")
+                if "ads_client" in locals():
+                    self.log_keyword_planner_error(
+                        error,
+                        workflow="Fill Search Volume",
+                        ads_client=ads_client,
+                    )
+                else:
+                    self.log_error(error, area="ads")
                 return
 
             try:

@@ -1,13 +1,12 @@
 """Safe, reusable Google Ads installed-app OAuth flow."""
 
-import re
 import shutil
 from pathlib import Path
 
-import yaml
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 from app_paths import get_google_ads_yaml_path
+from google_ads_config import load_google_ads_config, save_google_ads_config
 
 
 ADS_SCOPE = "https://www.googleapis.com/auth/adwords"
@@ -33,18 +32,6 @@ def _log(callback, message):
         callback(message)
 
 
-def _replace_refresh_token(text, token):
-    """Replace only refresh_token while retaining the rest of the YAML text."""
-    # A quoted YAML scalar avoids parser ambiguity without adding document
-    # markers or ever exposing the value to output/logging.
-    safe_value = "'" + str(token).replace("'", "''") + "'"
-    pattern = re.compile(r"(?m)^(\s*refresh_token\s*:\s*).*$")
-    if pattern.search(text):
-        return pattern.sub(lambda match: match.group(1) + safe_value, text, count=1)
-    suffix = "" if text.endswith("\n") or not text else "\n"
-    return text + suffix + f"refresh_token: {safe_value}\n"
-
-
 def reauthorize_google_ads(parent_window=None, log_callback=None):
     """Open Google OAuth and update only the saved refresh token.
 
@@ -60,8 +47,7 @@ def reauthorize_google_ads(parent_window=None, log_callback=None):
                 "enter Client ID and Client Secret first."
             )
 
-        original = path.read_text(encoding="utf-8")
-        values = yaml.safe_load(original) or {}
+        values = load_google_ads_config(path)
         client_id = str(values.get("client_id") or "").strip()
         client_secret = str(values.get("client_secret") or "").strip()
         if not client_id or not client_secret:
@@ -98,9 +84,8 @@ def reauthorize_google_ads(parent_window=None, log_callback=None):
 
         _log(log_callback, "Saving new authorization...")
         shutil.copy2(path, path.with_name(path.name + ".bak"))
-        updated = _replace_refresh_token(original, credentials.refresh_token)
-        path.write_text(updated, encoding="utf-8")
-        saved_values = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        values["refresh_token"] = credentials.refresh_token
+        saved_values = save_google_ads_config(path, values)
         if not is_valid_refresh_token(saved_values.get("refresh_token")):
             shutil.copy2(path.with_name(path.name + ".bak"), path)
             raise ValueError("Saved refresh token failed validation.")
