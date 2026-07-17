@@ -21,11 +21,11 @@ class GoogleAdsConfigTests(unittest.TestCase):
                     self.assertNotIn("login_customer_id", parsed)
 
     def test_dashed_login_customer_id_is_normalized(self):
-        self.assertEqual(normalize_login_customer_id("229-213-0719"), "2292130719")
+        self.assertEqual(normalize_login_customer_id("123-456-7890"), "1234567890")
 
     def test_customer_resource_name_is_normalized(self):
         self.assertEqual(
-            normalize_login_customer_id("customers/2292130719"), "2292130719"
+            normalize_login_customer_id("customers/1234567890"), "1234567890"
         )
 
     def test_short_login_customer_id_has_clear_error(self):
@@ -35,9 +35,9 @@ class GoogleAdsConfigTests(unittest.TestCase):
     def test_saved_login_customer_id_is_double_quoted(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "google-ads.yaml"
-            save_google_ads_config(path, {"login_customer_id": "229-213-0719"})
+            save_google_ads_config(path, {"login_customer_id": "123-456-7890"})
             self.assertIn(
-                'login_customer_id: "2292130719"', path.read_text(encoding="utf-8")
+                'login_customer_id: "1234567890"', path.read_text(encoding="utf-8")
             )
 
 

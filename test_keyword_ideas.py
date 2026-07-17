@@ -2,7 +2,7 @@ from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
 
 
-CUSTOMER_ID = "2292130719"
+CUSTOMER_ID = ""
 
 # Egypt = 2818
 GEO_TARGET_CONSTANT = "geoTargetConstants/2818"

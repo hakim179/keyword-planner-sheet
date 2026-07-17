@@ -1,8 +1,10 @@
 import json
+import os
 import re
 import threading
 import uuid
 import webbrowser
+import sys
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -11,7 +13,6 @@ from tkinter import messagebox
 import customtkinter as ctk
 import gspread
 from google.oauth2.service_account import Credentials
-from google.ads.googleads.client import GoogleAdsClient
 
 from app_paths import (
     get_google_ads_config_source,
@@ -23,6 +24,8 @@ from config import CUSTOMER_ID, GEO_TARGETS, LANGUAGES, SPREADSHEET_ID
 from google_ads_oauth import MissingOAuthClientCredentials, NoNewRefreshToken, reauthorize_google_ads
 from google_ads_config import load_google_ads_config
 from google_ads_diagnostics import format_runtime_google_ads_diagnostic
+from google_ads_runtime import configure_safe_logging, load_client, log_runtime_diagnostic
+from setup_state import SETUP_INCOMPLETE_MESSAGE, is_setup_complete
 from setup_wizard import open_setup_wizard
 from service_account_info import get_service_account_email
 from gui import (
@@ -41,7 +44,7 @@ def get_ads_client():
     if not path.exists():
         raise FileNotFoundError("Google Ads configuration is missing. Open Setup Wizard.")
     load_google_ads_config(path)
-    return GoogleAdsClient.load_from_storage(str(path))
+    return load_client(path)
 
 
 def get_ads_customer_id():
@@ -73,7 +76,8 @@ DEFAULT_SETTINGS = {
     "batch_size": "100",
     "theme": "Dark",
     "recent_spreadsheets": [],
-    "setup_completed": False,
+    "customer_id": "",
+    "setup_complete": False,
 }
 
 SHEETS_SCOPES = (
@@ -123,7 +127,7 @@ def load_settings():
     for key, value in saved.items():
         if key == "recent_spreadsheets" and isinstance(value, list):
             settings[key] = value
-        elif key == "setup_completed":
+        elif key == "setup_complete":
             settings[key] = bool(value)
         else:
             settings[key] = str(value)
@@ -150,7 +154,8 @@ def save_settings(settings):
         "batch_size": settings.get("batch_size", "100"),
         "theme": settings.get("theme", "Dark"),
         "recent_spreadsheets": recent_spreadsheets,
-        "setup_completed": bool(settings.get("setup_completed", False)),
+        "customer_id": str(settings.get("customer_id", "")).strip(),
+        "setup_complete": bool(settings.get("setup_complete", False)),
     }
     with SETTINGS_FILE.open("w", encoding="utf-8") as file:
         json.dump(safe_settings, file, indent=2)
@@ -329,9 +334,19 @@ class ModernKeywordPlannerApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         super().__init__()
+        log_runtime_diagnostic()
         self.title("Keyword Planner Sheet")
         self.geometry("1180x760")
         self.minsize(1080, 680)
+
+        if not is_setup_complete():
+            self.withdraw()
+            self.after(0, lambda: self.open_ads_setup_wizard(first_run=True))
+            return
+
+        self._build_dashboard()
+
+    def _build_dashboard(self):
 
         self.sheet_status = "Not tested"
         self.ads_status = "Not tested"
@@ -353,11 +368,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
         self.build_pages()
         self.show_page("Dashboard")
         self.refresh_header()
-        if not self.settings.get("setup_completed", False):
-            self.sidebar.grid_remove()
-            self.main.grid_remove()
-            self.after(100, lambda: self.open_ads_setup_wizard(first_run=True))
-        elif get_google_ads_yaml_path().exists():
+        if get_google_ads_yaml_path().exists():
             if get_google_ads_config_source() == "AppData":
                 self.log("Using Google Ads config from AppData.")
             else:
@@ -958,6 +969,9 @@ class ModernKeywordPlannerApp(ctk.CTk):
         self.after(0, write)
 
     def log_error(self, error, area=None):
+        if isinstance(error, FileNotFoundError):
+            self.log(SETUP_INCOMPLETE_MESSAGE)
+            return
         self.log(diagnostic_message(error, area=area))
 
     def log_keyword_planner_error(self, error, workflow, ads_client=None):
@@ -1249,8 +1263,12 @@ class ModernKeywordPlannerApp(ctk.CTk):
     def open_ads_setup_wizard(self, first_run=False):
         def completed():
             self.settings = load_settings()
-            self.sidebar.grid()
-            self.main.grid()
+            if not is_setup_complete():
+                messagebox.showerror("Setup incomplete", SETUP_INCOMPLETE_MESSAGE, parent=self)
+                return
+            if not hasattr(self, "main"):
+                self._build_dashboard()
+            self.deiconify()
             self.lift()
             self.refresh_header()
 
@@ -1712,8 +1730,9 @@ class ModernKeywordPlannerApp(ctk.CTk):
                 "language": self.settings_vars["language"].get(),
                 "batch_size": self.settings_vars["batch"].get().strip(),
                 "theme": self.settings_vars["theme"].get(),
-                "setup_completed": bool(self.settings.get("setup_completed", False)),
+                "setup_complete": bool(self.settings.get("setup_complete", False)),
                 "recent_spreadsheets": self.settings.get("recent_spreadsheets", []),
+                "customer_id": self.settings.get("customer_id", ""),
             }
             if settings["spreadsheet_id"]:
                 parse_spreadsheet_id(settings["spreadsheet_id"])
@@ -1765,6 +1784,15 @@ class ModernKeywordPlannerApp(ctk.CTk):
 
 
 def main():
+    configure_safe_logging()
+    self_test_output = os.environ.get("KEYWORD_PLANNER_PACKAGED_STEP4_TEST")
+    if "--packaged-step4-test" in sys.argv:
+        index = sys.argv.index("--packaged-step4-test")
+        self_test_output = sys.argv[index + 1] if len(sys.argv) > index + 1 else ""
+    if self_test_output and getattr(sys, "frozen", False):
+        from packaged_step4_self_test import run
+        run(self_test_output)
+        return
     app = ModernKeywordPlannerApp()
     app.mainloop()
 

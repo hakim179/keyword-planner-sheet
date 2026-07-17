@@ -1,7 +1,9 @@
 """Five-step, first-run setup wizard for the modern GUI."""
 
 import json
+import logging
 import shutil
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -9,18 +11,17 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 import yaml
-from google.ads.googleads.client import GoogleAdsClient
 
 from app_paths import (
     get_app_data_google_ads_yaml_path,
     get_app_data_service_account_path,
-    get_google_ads_config_source,
-    get_google_ads_yaml_path,
     get_settings_path,
 )
 from google_ads_diagnostics import classify_google_ads_error
+from google_ads_runtime import list_accessible_customers, safe_exception_details
 from google_ads_config import load_google_ads_config, normalize_login_customer_id, save_google_ads_config
 from google_ads_oauth import is_valid_refresh_token, reauthorize_google_ads
+from setup_state import setup_prerequisites_complete
 
 
 FIELDS = (
@@ -30,6 +31,7 @@ FIELDS = (
     ("customer_id", "Customer ID", False),
     ("login_customer_id", "Login Customer ID (optional)", False),
 )
+LOGGER = logging.getLogger(__name__)
 
 
 class FirstRunSetupWizard(ctk.CTkToplevel):
@@ -53,6 +55,7 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
         self.secret_visibility_buttons = {}
         self.last_ads_diagnostic = None
         self.accessible_customer_ids = []
+        self.spreadsheet_var = tk.StringVar(value=self._load_spreadsheet_id())
 
         self.title("First Run Setup Wizard")
         self.geometry("820x720")
@@ -114,6 +117,28 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
         self.email_label = self._text(f"Service Account Email: {self.service_email or self._saved_email() or 'Not available'}")
         ctk.CTkButton(self.body, text="Copy Service Account Email", fg_color="#374151", command=self.copy_email).pack(anchor="w", padx=12, pady=8)
         self._text("Share your Google Sheet with this email as Editor.")
+        ctk.CTkLabel(self.body, text="Spreadsheet ID or URL").pack(anchor="w", padx=12, pady=(12, 1))
+        ctk.CTkEntry(self.body, textvariable=self.spreadsheet_var).pack(fill="x", padx=12, pady=(0, 8))
+
+    def _load_spreadsheet_id(self):
+        try:
+            values = json.loads(get_settings_path().read_text(encoding="utf-8"))
+            return str(values.get("spreadsheet_id") or "").strip()
+        except (OSError, ValueError, AttributeError):
+            return ""
+
+    def _save_spreadsheet_id(self):
+        value = self.spreadsheet_var.get().strip()
+        if not value:
+            raise ValueError("Spreadsheet ID is required.")
+        path = get_settings_path()
+        try:
+            values = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            values = {}
+        values["spreadsheet_id"] = value
+        path.write_text(json.dumps(values, indent=2), encoding="utf-8")
+        return value
 
     def import_service_account(self):
         filename = filedialog.askopenfilename(parent=self, title="Select service-account.json", filetypes=(("JSON files", "*.json"),))
@@ -509,33 +534,91 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
                 status, message, diagnostic = "Connected", "", None
             except Exception as error:
                 status = "Error"
+                details = self._log_test_exception(f"Test Google {kind.title()}", error)
                 if kind == "ads":
                     diagnostic = classify_google_ads_error(error)
-                    message = f"Reason: {diagnostic['reason']}\nRecommended fix: {diagnostic['fix']}"
+                    message = self._exception_message(details)
                 else:
                     diagnostic = None
                     text = f"{type(error).__name__} {error}".lower()
                 if kind == "sheets" and any(x in text for x in ("permission", "403", "notfound", "not found")):
-                    message = "Share your Google Sheet with the service account email as Editor."
+                    message = self._exception_message(details) + "\nShare your Google Sheet with the service account email as Editor."
                 elif kind == "sheets":
-                    message = "Connection failed. Check the entered settings and try again."
+                    message = self._exception_message(details)
             self.after(0, lambda: self._test_done(kind, status, message, diagnostic))
         threading.Thread(target=task, daemon=True).start()
 
-    def test_sheets(self):
+    def _prepare_current_values(self, include_sheets=True, include_ads=True):
+        if include_sheets:
+            service_path = get_app_data_service_account_path()
+            if not service_path.exists():
+                raise FileNotFoundError("AppData service-account.json is missing.")
+            self._save_spreadsheet_id()
+        if include_ads:
+            if not self.save_ads(quiet=True):
+                raise ValueError("Current Google Ads fields are incomplete or invalid.")
+            if not get_app_data_google_ads_yaml_path().exists():
+                raise FileNotFoundError("AppData google-ads.yaml is missing.")
+        self._log_runtime_paths()
+
+    def _log_runtime_paths(self):
+        service_path = get_app_data_service_account_path().resolve()
+        ads_path = get_app_data_google_ads_yaml_path().resolve()
+        LOGGER.info(
+            "Setup test runtime: executable=%s; frozen=%s; service_account_path=%s; "
+            "service_account_exists=%s; google_ads_path=%s; google_ads_exists=%s; spreadsheet_id_exists=%s",
+            sys.executable,
+            bool(getattr(sys, "frozen", False)),
+            service_path,
+            service_path.exists(),
+            ads_path,
+            ads_path.exists(),
+            bool(self.spreadsheet_var.get().strip()),
+        )
+
+    def _log_test_exception(self, operation, error):
+        details = safe_exception_details(operation, error)
+        LOGGER.error(
+            "Setup connection failure: operation=%s; exception=%s; message=%s",
+            details["operation"], details["exception_type"], details["message"],
+        )
+        return details
+
+    @staticmethod
+    def _exception_message(details):
+        return "\n".join((
+            f"Failed operation: {details['operation']}",
+            f"Exception type: {details['exception_type']}",
+            f"Safe message: {details['message']}",
+        ))
+
+    def test_sheets(self, prepared=False):
+        if not prepared:
+            try:
+                self._prepare_current_values(include_sheets=True, include_ads=False)
+            except Exception as error:
+                details = self._log_test_exception("Save current Google Sheets setup", error)
+                self._test_done("sheets", "Error", self._exception_message(details))
+                return
         def check():
             import gspread
             from google.oauth2.service_account import Credentials
             scopes = ("https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive")
             client = gspread.authorize(Credentials.from_service_account_file(str(get_app_data_service_account_path()), scopes=scopes))
-            sheet_id = self.spreadsheet_id_callback().strip() if self.spreadsheet_id_callback else ""
-            if sheet_id:
-                client.open_by_key(sheet_id.split("/d/")[-1].split("/")[0] if "/d/" in sheet_id else sheet_id)
-            else:
-                client.list_spreadsheet_files()
+            sheet_id = self._load_spreadsheet_id()
+            client.open_by_key(sheet_id.split("/d/")[-1].split("/")[0] if "/d/" in sheet_id else sheet_id)
         self._run_test("sheets", check)
 
-    def test_ads(self):
+    def test_ads(self, prepared=False):
+        if not prepared:
+            try:
+                self._prepare_current_values(include_sheets=False, include_ads=True)
+            except Exception as error:
+                details = self._log_test_exception("Save current Google Ads setup", error)
+                diagnostic = classify_google_ads_error(error, stage="Config load")
+                diagnostic["exception_details"] = details
+                self._ads_authorization_failed(diagnostic)
+                return
         self.ads_status = "Testing..."
         self.keyword_planner_status = "Not tested"
         self.ads_label.configure(text="Google Ads authorization: Testing...")
@@ -546,11 +629,8 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
         def task():
             stage = "Config load"
             try:
-                client = self._create_ads_client()
-                stage = "OAuth authorization"
-                customer_service = client.get_service("CustomerService")
                 stage = "Accessible accounts"
-                response = customer_service.list_accessible_customers()
+                client, response = list_accessible_customers()
                 customer_ids = []
                 for resource_name in response.resource_names:
                     customer_id = self._customer_id(resource_name)
@@ -558,8 +638,7 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
                         customer_ids.append(customer_id)
             except Exception as error:
                 diagnostic = classify_google_ads_error(error, stage=stage)
-                if diagnostic.get("oauth_related"):
-                    diagnostic = classify_google_ads_error(error, stage="OAuth authorization")
+                diagnostic["exception_details"] = self._log_test_exception("List accessible Google Ads customers", error)
                 self.after(0, lambda: self._ads_authorization_failed(diagnostic))
                 return
 
@@ -582,6 +661,9 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
                 service.generate_keyword_ideas(request=request)
             except Exception as error:
                 diagnostic = classify_google_ads_error(error, stage=stage)
+                diagnostic["exception_details"] = self._log_test_exception(
+                    "Test Keyword Planner request", error
+                )
                 self.after(0, lambda: self._keyword_planner_done("Failed", diagnostic))
                 return
             self.after(0, lambda: self._keyword_planner_done("Connected", None))
@@ -617,8 +699,10 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
         self.ads_test_stage = diagnostic.get("stage", "Accessible accounts")
         self.ads_label.configure(text="Google Ads authorization: Failed")
         self.keyword_planner_label.configure(text="Keyword Planner test: Not tested")
+        details = diagnostic.get("exception_details")
+        message = self._exception_message(details) if details else f"Reason: {diagnostic['reason']}\nRecommended fix: {diagnostic['fix']}"
         self.ads_message.configure(
-            text=f"Reason: {diagnostic['reason']}\nRecommended fix: {diagnostic['fix']}",
+            text=message,
             text_color="#f59e0b",
         )
         self._show_ads_error_actions(diagnostic)
@@ -645,6 +729,8 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
                 "for the selected Customer ID.\nRecommended fix: Try another accessible Customer ID, "
                 "or use an active Google Ads account under your Manager Account."
             )
+        if diagnostic.get("exception_details"):
+            message = self._exception_message(diagnostic["exception_details"])
         self.keyword_planner_message.configure(
             text=message,
             text_color="#f59e0b",
@@ -652,8 +738,18 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
         self._show_ads_error_actions(diagnostic)
 
     def test_all(self):
-        self.test_sheets()
-        self.test_ads()
+        try:
+            self._prepare_current_values(include_sheets=True, include_ads=True)
+        except Exception as error:
+            details = self._log_test_exception("Save current setup before Test All", error)
+            message = self._exception_message(details)
+            self._test_done("sheets", "Error", message)
+            diagnostic = classify_google_ads_error(error, stage="Config load")
+            diagnostic["exception_details"] = details
+            self._ads_authorization_failed(diagnostic)
+            return
+        self.test_sheets(prepared=True)
+        self.test_ads(prepared=True)
 
     def _test_done(self, kind, status, message, diagnostic=None):
         if kind == "sheets":
@@ -671,16 +767,6 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
                 self._update_diagnostics_panel()
             elif diagnostic:
                 self._show_ads_error_actions(diagnostic)
-
-    def _create_ads_client(self):
-        path = get_google_ads_yaml_path()
-        if not path.exists():
-            raise FileNotFoundError("CONFIG_MISSING")
-        values = load_google_ads_config(path)
-        required = ("developer_token", "client_id", "client_secret", "refresh_token")
-        if any(not str(values.get(key) or "").strip() for key in required):
-            raise ValueError("CONFIG_MISSING required field")
-        return GoogleAdsClient.load_from_storage(str(path))
 
     def _show_ads_error_actions(self, diagnostic):
         self.error_actions.pack(fill="x", padx=12, pady=(0, 8))
@@ -711,14 +797,13 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
 
     def _safe_ads_config_details(self):
         try:
-            values = yaml.safe_load(get_google_ads_yaml_path().read_text(encoding="utf-8")) or {}
+            values = load_google_ads_config(get_app_data_google_ads_yaml_path())
         except Exception:
             values = {}
-        source = get_google_ads_config_source()
         return {
             "customer_id": self._customer_id(self._load_customer_id()),
             "login_customer_id": self._customer_id(values.get("login_customer_id")),
-            "source": "AppData" if source == "AppData" else "Project dev mode",
+            "source": "AppData",
         }
 
     def _update_diagnostics_panel(self):
@@ -734,7 +819,7 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
             category = "none"
             code = "Not available"
             request_id = "Not available"
-        self.diagnostics_text.configure(text="\n".join((
+        lines = [
             f"Error category: {category}",
             f"Failed stage: {diagnostic.get('stage', 'Not available') if diagnostic else 'Not available'}",
             f"Technical error code: {code}",
@@ -742,9 +827,26 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
             f"Current Customer ID: {config['customer_id']}",
             f"Current Login Customer ID: {config['login_customer_id']}",
             f"Active config source: {config['source']}",
-        )))
+        ]
+        if diagnostic and diagnostic.get("exception_details"):
+            details = diagnostic["exception_details"]
+            lines.extend((
+                f"Failed operation: {details['operation']}",
+                f"Exception type: {details['exception_type']}",
+                f"Safe exception message: {details['message']}",
+            ))
+        self.diagnostics_text.configure(text="\n".join(lines))
 
     def list_accessible_accounts(self):
+        try:
+            self._prepare_current_values(include_sheets=False, include_ads=True)
+        except Exception as error:
+            diagnostic = classify_google_ads_error(error, stage="Config load")
+            diagnostic["exception_details"] = self._log_test_exception(
+                "Save current Google Ads setup before listing accounts", error
+            )
+            self._accessible_accounts_done([], diagnostic)
+            return
         self.accounts_panel.pack(fill="x", padx=12, pady=(0, 10))
         self._clear_account_rows()
         self.accounts_status.configure(text="Loading accessible Google Ads accounts...", text_color="#9ca3af")
@@ -752,11 +854,8 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
         def task():
             stage = "Config load"
             try:
-                client = self._create_ads_client()
-                stage = "OAuth authorization"
-                customer_service = client.get_service("CustomerService")
                 stage = "Accessible accounts"
-                response = customer_service.list_accessible_customers()
+                client, response = list_accessible_customers()
                 customer_ids = []
                 for resource_name in response.resource_names:
                     customer_id = self._customer_id(resource_name)
@@ -765,8 +864,9 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
                 self.after(0, lambda: self._accessible_accounts_done(customer_ids, None))
             except Exception as error:
                 diagnostic = classify_google_ads_error(error, stage=stage)
-                if diagnostic.get("oauth_related"):
-                    diagnostic = classify_google_ads_error(error, stage="OAuth authorization")
+                diagnostic["exception_details"] = self._log_test_exception(
+                    "List accessible Google Ads customers", error
+                )
                 self.after(0, lambda: self._accessible_accounts_done([], diagnostic))
 
         threading.Thread(target=task, daemon=True).start()
@@ -788,15 +888,18 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
             )
             request_id = diagnostic.get("request_id") or "Not available"
             code = diagnostic.get("code") or "Not available"
-            self.accounts_status.configure(
-                text="\n".join((
+            lines = [
                     "Could not list accessible Google Ads accounts.",
                     f"Reason: {diagnostic['reason']}",
                     f"Recommended fix: {diagnostic['fix']}",
                     f"Diagnostic category: {diagnostic['category']}",
                     f"Technical error code: {code}",
                     f"Google Ads request_id: {request_id}",
-                )),
+            ]
+            if diagnostic.get("exception_details"):
+                lines.append(self._exception_message(diagnostic["exception_details"]))
+            self.accounts_status.configure(
+                text="\n".join(lines),
                 text_color="#f59e0b",
             )
             self._show_ads_error_actions(diagnostic)
@@ -872,6 +975,8 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
             path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
         except Exception:
             missing.append("Allow settings.json to be saved")
+        if not missing and not setup_prerequisites_complete():
+            missing.append("Save valid credentials, authorization, and Customer ID")
         return missing
 
     def back(self):
@@ -892,7 +997,7 @@ class FirstRunSetupWizard(ctk.CTkToplevel):
         path = get_settings_path()
         try:
             settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-            settings["setup_completed"] = True
+            settings["setup_complete"] = True
             path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
         except Exception as error:
             messagebox.showerror("Could not finish", f"settings.json could not be saved: {error}", parent=self)
