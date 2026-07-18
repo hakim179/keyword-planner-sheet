@@ -1,5 +1,5 @@
-#define MyAppName "Keyword Planner Sheet"
-#define MyAppVersion "1.0.0"
+﻿#define MyAppName "Keyword Planner Sheet"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Ahmed Abd El-Hakim"
 #define MyAppExeName "Keyword Planner Sheet.exe"
 
@@ -12,7 +12,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..\installer-output
-OutputBaseFilename=KeywordPlannerSheetSetup-1.0.0
+OutputBaseFilename=KeywordPlannerSheetSetup-{#MyAppVersion}
 SetupIconFile=..\app_icon.ico
 UninstallDisplayIcon={app}\app_icon.ico
 Compression=lzma2
@@ -35,3 +35,4 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+

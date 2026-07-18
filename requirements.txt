@@ -1,6 +1,6 @@
 gspread
 google-auth
-google-ads
+google-ads==31.1.0
 google-auth-oauthlib
 PyYAML
 customtkinter

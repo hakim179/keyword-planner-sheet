@@ -8,11 +8,11 @@ from tkinter.scrolledtext import ScrolledText
 
 import gspread
 from gspread.exceptions import APIError, SpreadsheetNotFound, WorksheetNotFound
-from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
 from google.oauth2.service_account import Credentials
 
 from google_ads_diagnostics import format_runtime_google_ads_diagnostic
+from google_ads_runtime import load_client
 
 from config import (
     CUSTOMER_ID,
@@ -324,7 +324,7 @@ def get_sheet_client():
 
 def get_ads_client():
     require_file(GOOGLE_ADS_CONFIG_FILE)
-    return GoogleAdsClient.load_from_storage(GOOGLE_ADS_CONFIG_FILE)
+    return load_client(GOOGLE_ADS_CONFIG_FILE)
 
 
 def get_historical_metrics(ads_client, keywords):

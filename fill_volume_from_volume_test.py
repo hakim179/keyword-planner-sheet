@@ -3,8 +3,8 @@ from collections import defaultdict
 
 import gspread
 from google.oauth2.service_account import Credentials
-from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
+from google_ads_runtime import load_client
 
 from config import (
     SPREADSHEET_NAME,
@@ -45,7 +45,7 @@ def get_sheet_client():
 
 
 def get_ads_client():
-    return GoogleAdsClient.load_from_storage(GOOGLE_ADS_CONFIG_FILE)
+    return load_client(GOOGLE_ADS_CONFIG_FILE)
 
 
 def normalize_keyword(text):
