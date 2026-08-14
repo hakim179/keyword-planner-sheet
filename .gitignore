@@ -23,3 +23,14 @@ settings.json
 Thumbs.db
 .DS_Store
 run_app.bat
+# Additional sensitive credential files
+credentials.json
+client_secret*.json
+token.json
+*refresh_token*
+*.pem
+*.key
+*.p12
+
+# Built executables/installers should not be committed
+*.exe

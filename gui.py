@@ -13,6 +13,9 @@ from google.oauth2.service_account import Credentials
 
 from google_ads_diagnostics import format_runtime_google_ads_diagnostic
 from google_ads_runtime import load_client
+from google_ads_resilience import call_with_retry
+from google_ads_targeting import TARGETING
+from google_sheets_tabs import resolve_worksheet
 
 from config import (
     CUSTOMER_ID,
@@ -333,15 +336,17 @@ def get_historical_metrics(ads_client, keywords):
     request = ads_client.get_type("GenerateKeywordHistoricalMetricsRequest")
     request.customer_id = CUSTOMER_ID
     request.keywords.extend(keywords)
-    request.geo_target_constants.append(
-        GEO_TARGETS.get(DEFAULT_COUNTRY, GEO_TARGETS["Egypt"])
-    )
-    request.language = LANGUAGES.get(DEFAULT_LANGUAGE, LANGUAGES["Arabic"])
+    request.geo_target_constants.append(TARGETING.resolve_country(DEFAULT_COUNTRY))
+    request.language = TARGETING.resolve_language(DEFAULT_LANGUAGE)
     request.keyword_plan_network = (
         ads_client.enums.KeywordPlanNetworkEnum.GOOGLE_SEARCH
     )
 
-    response = service.generate_keyword_historical_metrics(request=request)
+    response = call_with_retry(
+        lambda timeout: service.generate_keyword_historical_metrics(
+            request=request, timeout=timeout
+        )
+    )
 
     results = {}
     for item in response.results:
@@ -478,7 +483,7 @@ class KeywordPlannerGui:
         return parse_spreadsheet_id(self.spreadsheet_var.get())
 
     def validate_sheet_selection(self):
-        sheet_name = self.sheet_var.get().strip()
+        sheet_name = self.sheet_var.get()
         if not sheet_name:
             raise ValueError(
                 "Sheet selection is empty. Click Load Sheets and choose a tab."
@@ -515,7 +520,7 @@ class KeywordPlannerGui:
 
     def update_sheet_list(self, names):
         self.sheet_combo["values"] = names
-        current = self.sheet_var.get().strip()
+        current = self.sheet_var.get()
         if names and current not in names:
             self.sheet_var.set(names[0])
 
@@ -579,7 +584,7 @@ class KeywordPlannerGui:
             try:
                 sheet_client = get_sheet_client()
                 spreadsheet = sheet_client.open_by_key(spreadsheet_id)
-                control_sheet = spreadsheet.worksheet(sheet_name)
+                control_sheet = resolve_worksheet(spreadsheet, sheet_name)
                 headers = [header.strip() for header in control_sheet.row_values(1)]
                 rows = control_sheet.get_all_records()
             except Exception as error:
@@ -715,7 +720,7 @@ class KeywordPlannerGui:
 
         total_updates = 0
         for source_sheet_name, updates in updates_by_sheet.items():
-            source_worksheet = spreadsheet.worksheet(source_sheet_name)
+            source_worksheet = resolve_worksheet(spreadsheet, source_sheet_name)
             source_worksheet.batch_update(
                 updates,
                 value_input_option="USER_ENTERED",
