@@ -1,5 +1,5 @@
 ﻿#define MyAppName "Keyword Planner Sheet"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Ahmed Abd El-Hakim"
 #define MyAppExeName "Keyword Planner Sheet.exe"
 
