@@ -5,6 +5,7 @@ import threading
 import uuid
 import webbrowser
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -20,11 +21,16 @@ from app_paths import (
     get_service_account_path,
     get_settings_path,
 )
-from config import CUSTOMER_ID, GEO_TARGETS, LANGUAGES, SPREADSHEET_ID
+from config import CUSTOMER_ID, SPREADSHEET_ID
 from google_ads_oauth import MissingOAuthClientCredentials, NoNewRefreshToken, reauthorize_google_ads
 from google_ads_config import load_google_ads_config
 from google_ads_diagnostics import format_runtime_google_ads_diagnostic
 from google_ads_runtime import configure_safe_logging, load_client, log_runtime_diagnostic
+from google_ads_resilience import call_with_retry
+from google_ads_targeting import TARGETING
+from google_sheets_tabs import resolve_worksheet
+from workflow_inputs import parse_optional_max_results
+from workflow_cancellation import WorkflowCancellation, WorkflowCancelled
 from setup_state import SETUP_INCOMPLETE_MESSAGE, is_setup_complete
 from setup_wizard import open_setup_wizard
 from service_account_info import get_service_account_email
@@ -74,6 +80,7 @@ DEFAULT_SETTINGS = {
     "country": "Egypt",
     "language": "Arabic",
     "batch_size": "100",
+    "max_results": "",
     "theme": "Dark",
     "recent_spreadsheets": [],
     "customer_id": "",
@@ -85,6 +92,302 @@ SHEETS_SCOPES = (
     "https://www.googleapis.com/auth/drive",
 )
 
+PAUSE_BUTTON_COLOR = "#b45309"
+CONTINUE_BUTTON_COLOR = "#14532d"
+
+
+def filter_dropdown_values(values, typed_text):
+    """Filter an in-memory target list without changing the selected value."""
+    query = str(typed_text or "").casefold()
+    items = list(values)
+    if not query:
+        return items
+    return [item for item in items if query in str(item).casefold()]
+
+
+def choose_popup_position(widget_x, widget_y, widget_width, widget_height,
+                          popup_width, popup_height, screen_width, screen_height):
+    """Place the popup without covering the form row immediately below it."""
+    margin = 8
+    if widget_y - popup_height >= margin:
+        return widget_x, widget_y - popup_height
+    right_x = widget_x + widget_width
+    if right_x + popup_width <= screen_width - margin:
+        return right_x, min(widget_y, screen_height - popup_height - margin)
+    left_x = widget_x - popup_width
+    if left_x >= margin:
+        return left_x, min(widget_y, screen_height - popup_height - margin)
+    return widget_x, min(
+        widget_y + widget_height, screen_height - popup_height - margin
+    )
+
+
+def completed_range_log(start_row, end_row, processed_count, item_label):
+    """Build the final successful input-range message."""
+    if end_row < start_row:
+        return (
+            f"Completed input range: no source rows | "
+            f"{item_label} processed: {processed_count} | Next row: {start_row}"
+        )
+    return (
+        f"Completed input range: rows {start_row} \u2192 {end_row} | "
+        f"{item_label} processed: {processed_count} | Next row: {end_row + 1}"
+    )
+
+
+def stopped_range_log(start_row, completed_end_row, processed_count, item_label):
+    """Build the final stopped message from safely completed source rows."""
+    if completed_end_row is None:
+        completed_range = "none"
+        next_row = start_row
+    else:
+        completed_range = f"{start_row} \u2192 {completed_end_row}"
+        next_row = completed_end_row + 1
+    return (
+        f"Stopped by user | Input rows completed: {completed_range} | "
+        f"{item_label} processed: {processed_count} | "
+        f"Next row to continue: {next_row}"
+    )
+
+
+def visited_range_log(start_row, end_row, successful_count, failed_count):
+    """Build a truthful final message when some source seeds failed."""
+    return (
+        f"Source range visited: rows {start_row} \u2192 {end_row} | "
+        f"Successful seeds: {successful_count} | Failed seeds: {failed_count} | "
+        f"Next row after range: {end_row + 1}"
+    )
+
+
+class ReliableEntry(ctk.CTkEntry):
+    """Make the complete visible entry surface behave like its text control."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._canvas.bind("<Button-1>", self._focus_text_control, add="+")
+
+    def _focus_text_control(self, event):
+        if self._entry.cget("state") not in {tk.NORMAL, "normal"}:
+            return None
+
+        self._entry.focus_set()
+        entry_left = self._entry.winfo_x()
+        entry_right = entry_left + self._entry.winfo_width()
+        if event.x <= entry_left:
+            cursor_index = 0
+        elif event.x >= entry_right:
+            cursor_index = tk.END
+        else:
+            cursor_index = self._entry.index(f"@{event.x - entry_left}")
+        self._entry.icursor(cursor_index)
+        return "break"
+
+
+class FilterableOptionMenu(ctk.CTkComboBox):
+    """A visually matching combo box with a keyboard-aware popup list."""
+
+    def __init__(self, *args, **kwargs):
+        self._official_variable = kwargs.pop("variable", None)
+        self._all_filter_values = list(kwargs.get("values") or [])
+        self._last_valid_selection = (
+            self._official_variable.get() if self._official_variable is not None else ""
+        )
+        self._search_buffer = ""
+        self._popup = None
+        self._listbox = None
+        self._focus_out_job = None
+        super().__init__(*args, variable=None, **kwargs)
+        self._set_entry_text(self._last_valid_selection)
+        self._entry.bind("<KeyPress>", self._entry_keypress, add="+")
+        self._entry.bind("<FocusOut>", self._entry_focus_out, add="+")
+        self._entry.bind("<FocusIn>", self._entry_focus_in, add="+")
+
+    def configure(self, require_redraw=False, **kwargs):
+        if "values" in kwargs:
+            self._all_filter_values = list(kwargs["values"])
+        if "variable" in kwargs:
+            self._official_variable = kwargs.pop("variable")
+        return super().configure(require_redraw=require_redraw, **kwargs)
+
+    config = configure
+
+    def _set_entry_text(self, text):
+        self._entry.delete(0, tk.END)
+        self._entry.insert(0, text)
+
+    def _clicked(self, event=None):
+        if self._popup is not None:
+            self._cancel_search()
+        elif self._state is not tk.DISABLED and self._all_filter_values:
+            self._open_dropdown_menu()
+
+    def _open_dropdown_menu(self):
+        self._last_valid_selection = (
+            self._official_variable.get()
+            if self._official_variable is not None
+            else self._last_valid_selection
+        )
+        self._search_buffer = ""
+        popup = tk.Toplevel(self)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.transient(self.winfo_toplevel())
+
+        background = self._apply_appearance_mode(self._dropdown_menu.cget("fg_color"))
+        foreground = self._apply_appearance_mode(self._dropdown_menu.cget("text_color"))
+        selected = self._apply_appearance_mode(self._dropdown_menu.cget("hover_color"))
+        frame = tk.Frame(popup, bg=background, bd=0, highlightthickness=0)
+        frame.pack(fill="both", expand=True)
+        listbox = tk.Listbox(
+            frame,
+            activestyle="none",
+            bg=background,
+            fg=foreground,
+            selectbackground=selected,
+            selectforeground=foreground,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=0,
+            exportselection=False,
+            font=self._apply_font_scaling(self._font),
+        )
+        scrollbar = tk.Scrollbar(frame, orient="vertical", command=listbox.yview)
+        listbox.configure(yscrollcommand=scrollbar.set)
+        listbox.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        listbox.bind("<ButtonRelease-1>", self._mouse_select, add="+")
+        listbox.bind("<Escape>", lambda _event: self._cancel_search(), add="+")
+
+        self._popup = popup
+        self._listbox = listbox
+        self._refresh_popup(self._all_filter_values)
+        width = max(self.winfo_width(), 220)
+        rows = min(12, max(1, len(self._all_filter_values)))
+        row_height = max(22, int(self._apply_widget_scaling(24)))
+        height = rows * row_height
+        popup_x, popup_y = choose_popup_position(
+            self.winfo_rootx(), self.winfo_rooty(), self.winfo_width(),
+            self.winfo_height(), width, height, self.winfo_screenwidth(),
+            self.winfo_screenheight(),
+        )
+        popup.geometry(f"{width}x{height}+{popup_x}+{popup_y}")
+        popup.deiconify()
+        popup.lift()
+        self._entry.focus_set()
+        self._entry.selection_range(0, tk.END)
+
+    def _entry_keypress(self, event):
+        if self._popup is None:
+            if event.char and event.char.isprintable():
+                self._open_dropdown_menu()
+            else:
+                return None
+        if event.keysym == "Escape":
+            self._cancel_search()
+        elif event.keysym in {"Return", "KP_Enter"}:
+            self._select_highlighted()
+        elif event.keysym in {"Up", "Down"}:
+            self._move_highlight(-1 if event.keysym == "Up" else 1)
+        elif event.keysym == "BackSpace":
+            self._search_buffer = self._search_buffer[:-1]
+            self._apply_search_buffer()
+        elif event.char and event.char.isprintable():
+            self._search_buffer += event.char
+            self._apply_search_buffer()
+        else:
+            return None
+        return "break"
+
+    def _apply_search_buffer(self):
+        self._set_entry_text(self._search_buffer)
+        self._refresh_popup(
+            filter_dropdown_values(self._all_filter_values, self._search_buffer)
+        )
+
+    def _refresh_popup(self, values):
+        if self._listbox is None:
+            return
+        self._listbox.delete(0, tk.END)
+        for value in values:
+            self._listbox.insert(tk.END, value)
+        if values:
+            self._listbox.selection_set(0)
+            self._listbox.activate(0)
+
+    def _move_highlight(self, direction):
+        if self._listbox is None or self._listbox.size() == 0:
+            return
+        selected = self._listbox.curselection()
+        current = selected[0] if selected else 0
+        target = max(0, min(self._listbox.size() - 1, current + direction))
+        self._listbox.selection_clear(0, tk.END)
+        self._listbox.selection_set(target)
+        self._listbox.activate(target)
+        self._listbox.see(target)
+
+    def _mouse_select(self, _event=None):
+        self._select_highlighted()
+
+    def _select_highlighted(self):
+        if self._listbox is None:
+            return
+        selected = self._listbox.curselection()
+        if selected:
+            self._commit_selection(self._listbox.get(selected[0]))
+
+    def _commit_selection(self, value):
+        if value not in self._all_filter_values:
+            return
+        self._last_valid_selection = value
+        if self._official_variable is not None:
+            self._official_variable.set(value)
+        self._set_entry_text(value)
+        command = self._command
+        self._close_popup()
+        if command is not None:
+            command(value)
+
+    def _entry_focus_out(self, _event=None):
+        self._cancel_focus_out_job()
+        self._focus_out_job = self.after_idle(self._cancel_if_focus_left)
+
+    def _entry_focus_in(self, _event=None):
+        self._cancel_focus_out_job()
+
+    def _cancel_focus_out_job(self):
+        if self._focus_out_job is not None:
+            try:
+                self.after_cancel(self._focus_out_job)
+            except tk.TclError:
+                pass
+            self._focus_out_job = None
+
+    def _cancel_if_focus_left(self):
+        self._focus_out_job = None
+        focused = self.focus_get()
+        if focused is self._listbox:
+            return
+        if self._popup is not None and focused is not self._entry:
+            self._cancel_search()
+
+    def _cancel_search(self):
+        self._set_entry_text(self._last_valid_selection)
+        self._close_popup()
+        return "break"
+
+    def _close_popup(self):
+        self._cancel_focus_out_job()
+        popup = self._popup
+        self._popup = None
+        self._listbox = None
+        self._search_buffer = ""
+        if popup is not None and popup.winfo_exists():
+            popup.destroy()
+
+    def destroy(self):
+        self._close_popup()
+        super().destroy()
+
 
 def get_sheet_client():
     credentials = Credentials.from_service_account_file(
@@ -94,8 +397,6 @@ def get_sheet_client():
 
 RESULT_HEADERS = [
     "run_id",
-    "family_id",
-    "family_name",
     "source_seed",
     "keyword",
     "avg_monthly_searches",
@@ -107,6 +408,39 @@ RESULT_HEADERS = [
     "language",
     "pulled_at",
 ]
+LEGACY_RESULT_HEADERS = [
+    "run_id", "family_id", "family_name", *RESULT_HEADERS[1:]
+]
+
+
+def result_row_values(run_id, source_seed, idea, country, language, pulled_at):
+    return [
+        run_id,
+        source_seed,
+        idea["keyword"],
+        idea["avg_monthly_searches"],
+        idea["competition"],
+        idea["competition_index"],
+        idea["low_top_page_bid"],
+        idea["high_top_page_bid"],
+        country,
+        language,
+        pulled_at,
+    ]
+
+
+def adapt_result_row_for_headers(row, headers):
+    """Preserve alignment in existing legacy result tabs without old metadata."""
+    if not headers or headers == RESULT_HEADERS:
+        return row
+    if headers == LEGACY_RESULT_HEADERS:
+        if not row:
+            return row
+        return [row[0], "", "", *row[1:]]
+    raise ValueError(
+        "Results sheet headers do not match the current or legacy Keyword Ideas schema. "
+        "Choose a compatible results tab or an empty tab."
+    )
 
 
 def now_text():
@@ -124,7 +458,10 @@ def load_settings():
         return DEFAULT_SETTINGS.copy()
 
     settings = DEFAULT_SETTINGS.copy()
+    obsolete_keys = {"family_id_column", "family_name_column", "family_id_col", "family_name_col"}
     for key, value in saved.items():
+        if key in obsolete_keys:
+            continue
         if key == "recent_spreadsheets" and isinstance(value, list):
             settings[key] = value
         elif key == "setup_complete":
@@ -152,6 +489,7 @@ def save_settings(settings):
         "country": settings.get("country", "Egypt"),
         "language": settings.get("language", "Arabic"),
         "batch_size": settings.get("batch_size", "100"),
+        "max_results": settings.get("max_results", ""),
         "theme": settings.get("theme", "Dark"),
         "recent_spreadsheets": recent_spreadsheets,
         "customer_id": str(settings.get("customer_id", "")).strip(),
@@ -275,17 +613,27 @@ def micros_to_currency(value):
     return round(value / 1_000_000, 2)
 
 
-def get_historical_metrics(ads_client, keywords, country, language):
+def get_historical_metrics(
+    ads_client, keywords, country, language, event_callback=None, cancel_event=None,
+    workflow_control=None,
+):
     service = ads_client.get_service("KeywordPlanIdeaService")
 
     request = ads_client.get_type("GenerateKeywordHistoricalMetricsRequest")
     request.customer_id = get_ads_customer_id()
     request.keywords.extend(keywords)
-    request.geo_target_constants.append(GEO_TARGETS.get(country, GEO_TARGETS["Egypt"]))
-    request.language = LANGUAGES.get(language, LANGUAGES["Arabic"])
+    request.geo_target_constants.append(TARGETING.resolve_country(country))
+    request.language = TARGETING.resolve_language(language)
     request.keyword_plan_network = ads_client.enums.KeywordPlanNetworkEnum.GOOGLE_SEARCH
 
-    response = service.generate_keyword_historical_metrics(request=request)
+    response = call_with_retry(
+        lambda timeout: service.generate_keyword_historical_metrics(
+            request=request, timeout=timeout
+        ),
+        event_callback=event_callback,
+        cancel_event=cancel_event,
+        workflow_control=workflow_control,
+    )
 
     results = {}
     for item in response.results:
@@ -293,31 +641,46 @@ def get_historical_metrics(ads_client, keywords, country, language):
     return results
 
 
-def get_keyword_ideas(ads_client, seed_keyword, country, language, max_results):
+def get_keyword_ideas(
+    ads_client, seed_keyword, country, language, max_results, event_callback=None,
+    cancel_event=None,
+    workflow_control=None,
+):
     service = ads_client.get_service("KeywordPlanIdeaService")
 
     request = ads_client.get_type("GenerateKeywordIdeasRequest")
     request.customer_id = get_ads_customer_id()
-    request.language = LANGUAGES.get(language, LANGUAGES["Arabic"])
-    request.geo_target_constants.append(GEO_TARGETS.get(country, GEO_TARGETS["Egypt"]))
+    request.language = TARGETING.resolve_language(language)
+    request.geo_target_constants.append(TARGETING.resolve_country(country))
     request.include_adult_keywords = False
     request.keyword_plan_network = ads_client.enums.KeywordPlanNetworkEnum.GOOGLE_SEARCH
     request.keyword_seed.keywords.append(seed_keyword)
 
-    ideas = []
-    for idea in service.generate_keyword_ideas(request=request):
-        metrics = idea.keyword_idea_metrics
-        ideas.append({
-            "keyword": idea.text,
-            "avg_monthly_searches": metrics.avg_monthly_searches,
-            "competition": metrics.competition.name,
-            "competition_index": metrics.competition_index,
-            "low_top_page_bid": micros_to_currency(metrics.low_top_of_page_bid_micros),
-            "high_top_page_bid": micros_to_currency(metrics.high_top_of_page_bid_micros),
-        })
-        if len(ideas) >= max_results:
-            break
-    return ideas
+    def fetch(timeout):
+        ideas = []
+        seen = set()
+        for idea in service.generate_keyword_ideas(request=request, timeout=timeout):
+            key = normalize_keyword(idea.text)
+            if key in seen:
+                continue
+            seen.add(key)
+            metrics = idea.keyword_idea_metrics
+            ideas.append({
+                "keyword": idea.text,
+                "avg_monthly_searches": metrics.avg_monthly_searches,
+                "competition": metrics.competition.name,
+                "competition_index": metrics.competition_index,
+                "low_top_page_bid": micros_to_currency(metrics.low_top_of_page_bid_micros),
+                "high_top_page_bid": micros_to_currency(metrics.high_top_of_page_bid_micros),
+            })
+            if max_results is not None and len(ideas) >= max_results:
+                break
+        return ideas
+
+    return call_with_retry(
+        fetch, event_callback=event_callback, cancel_event=cancel_event,
+        workflow_control=workflow_control,
+    )
 
 
 def set_spreadsheet_reference_text(variable, text):
@@ -338,6 +701,21 @@ class ModernKeywordPlannerApp(ctk.CTk):
         self.title("Keyword Planner Sheet")
         self.geometry("1180x760")
         self.minsize(1080, 680)
+        self.protocol("WM_DELETE_WINDOW", self.on_window_close)
+        self.is_running = False
+        self.workflow_cancellation = WorkflowCancellation()
+        self.current_task_cancellable = False
+        self.worker_thread = None
+        self.close_requested = False
+
+        if not is_setup_complete():
+            self.withdraw()
+            self.after(0, lambda: self.open_ads_setup_wizard(first_run=True))
+            return
+
+        self._build_dashboard()
+
+    def _build_dashboard(self):
 
         if not is_setup_complete():
             self.withdraw()
@@ -358,14 +736,16 @@ class ModernKeywordPlannerApp(ctk.CTk):
         self.current_spreadsheet_name = "-"
         self.current_spreadsheet_id = "-"
         self.current_spreadsheet_url = "-"
-        self.is_running = False
         self.current_page = "Dashboard"
         self.sheet_names = []
+        self.sheet_names_by_target = {"volume": [], "ideas": []}
+        self.loaded_spreadsheet_ids = {"volume": "", "ideas": ""}
         self.page_buttons = {}
         self.reconnect_buttons = []
 
         self.build_shell()
         self.build_pages()
+        threading.Thread(target=self.refresh_targeting_options, daemon=True).start()
         self.show_page("Dashboard")
         self.refresh_header()
         if get_google_ads_yaml_path().exists():
@@ -425,6 +805,14 @@ class ModernKeywordPlannerApp(ctk.CTk):
 
         self.header_spreadsheet = ctk.CTkLabel(self.header, text="", text_color="#9ca3af")
         self.header_spreadsheet.grid(row=1, column=0, padx=22, pady=(0, 14), sticky="w")
+
+        self.request_status_label = ctk.CTkLabel(
+            self.header, text="", text_color="#9ca3af", anchor="e"
+        )
+        self.request_status_label.grid(row=0, column=1, sticky="e", padx=12, pady=(14, 0))
+        self._request_timer_job = None
+        self._request_started = None
+        self._request_context = ""
 
         badge_row = ctk.CTkFrame(self.header, fg_color="transparent")
         badge_row.grid(row=0, column=2, rowspan=2, padx=16, pady=14, sticky="e")
@@ -611,6 +999,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
         self.volume_spreadsheet_entry.bind("<Control-V>", lambda event: self.handle_paste_for_field("volume", self.volume_vars["spreadsheet"], self.volume_spreadsheet_entry))
         self.volume_spreadsheet_entry.bind("<Shift-Insert>", lambda event: self.handle_paste_for_field("volume", self.volume_vars["spreadsheet"], self.volume_spreadsheet_entry))
         self.volume_spreadsheet_entry.bind("<Button-3>", lambda event: self.show_spreadsheet_context_menu(event, self.volume_vars["spreadsheet"], "volume"))
+        self.volume_spreadsheet_entry.bind("<KeyRelease>", lambda _event: self.invalidate_sheet_tabs("volume"))
         ctk.CTkButton(top, text="Paste", width=80, command=lambda: self.handle_paste_for_field("volume", self.volume_vars["spreadsheet"], self.volume_spreadsheet_entry)).pack(side="left", padx=(0, 6))
         ctk.CTkButton(top, text="Load Tabs", width=120, command=lambda: self.load_sheets_for("volume")).pack(side="left", padx=(0, 6))
         ctk.CTkButton(top, text="Save", width=90, command=lambda: self.save_current_spreadsheet("volume")).pack(side="left", padx=(0, 6))
@@ -630,8 +1019,8 @@ class ModernKeywordPlannerApp(ctk.CTk):
             grid.grid_columnconfigure(col, weight=1)
 
         self.volume_sheet_option = self.add_option_grid(grid, "Source Sheet", self.volume_vars["sheet"], ["Load sheets first"], 0, 0)
-        self.add_option_grid(grid, "Country", self.volume_vars["country"], list(GEO_TARGETS.keys()), 0, 1)
-        self.add_option_grid(grid, "Language", self.volume_vars["language"], list(LANGUAGES.keys()), 0, 2)
+        self.volume_country_option = self.add_option_grid(grid, "Country", self.volume_vars["country"], list(TARGETING.countries), 0, 1, filterable=True)
+        self.volume_language_option = self.add_option_grid(grid, "Language", self.volume_vars["language"], list(TARGETING.languages), 0, 2, filterable=True)
         self.add_entry_grid(grid, "Column Pairs", self.volume_vars["pairs"], "A:B, C:D, E:F", 0, 3)
         self.add_entry_grid(grid, "Start Row", self.volume_vars["start"], "2", 1, 0)
         self.add_entry_grid(grid, "End Row", self.volume_vars["end"], "Optional", 1, 1)
@@ -649,6 +1038,16 @@ class ModernKeywordPlannerApp(ctk.CTk):
         ctk.CTkButton(actions, text="Preview", height=40, fg_color="#374151", command=self.preview_volume).pack(side="left", padx=(0, 10))
         self.volume_run_button = ctk.CTkButton(actions, text="Run Preview Only", height=40, command=self.run_volume)
         self.volume_run_button.pack(side="left")
+        self.volume_pause_button = ctk.CTkButton(
+            actions, text="Pause", height=40, fg_color=PAUSE_BUTTON_COLOR,
+            command=self.toggle_workflow_pause, state="disabled",
+        )
+        self.volume_pause_button.pack(side="left", padx=(10, 0))
+        self.volume_stop_button = ctk.CTkButton(
+            actions, text="Stop", height=40, fg_color="#b91c1c",
+            command=self.request_workflow_stop, state="disabled",
+        )
+        self.volume_stop_button.pack(side="left", padx=(10, 0))
         self.refresh_volume_run_text()
         return frame
 
@@ -663,9 +1062,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
             "start": ctk.StringVar(value="2"),
             "end": ctk.StringVar(value=""),
             "seed_col": ctk.StringVar(value="C"),
-            "family_id_col": ctk.StringVar(value="A"),
-            "family_name_col": ctk.StringVar(value="B"),
-            "max_results": ctk.StringVar(value="100"),
+            "max_results": ctk.StringVar(value=self.settings.get("max_results", "")),
             "dry_run": ctk.BooleanVar(value=True),
         }
 
@@ -691,6 +1088,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
         self.ideas_spreadsheet_entry.bind("<Control-V>", lambda event: self.handle_paste_for_field("ideas", self.ideas_vars["spreadsheet"], self.ideas_spreadsheet_entry))
         self.ideas_spreadsheet_entry.bind("<Shift-Insert>", lambda event: self.handle_paste_for_field("ideas", self.ideas_vars["spreadsheet"], self.ideas_spreadsheet_entry))
         self.ideas_spreadsheet_entry.bind("<Button-3>", lambda event: self.show_spreadsheet_context_menu(event, self.ideas_vars["spreadsheet"], "ideas"))
+        self.ideas_spreadsheet_entry.bind("<KeyRelease>", lambda _event: self.invalidate_sheet_tabs("ideas"))
         ctk.CTkButton(top, text="Paste", width=80, command=lambda: self.handle_paste_for_field("ideas", self.ideas_vars["spreadsheet"], self.ideas_spreadsheet_entry)).pack(side="left", padx=(0, 6))
         ctk.CTkButton(top, text="Load Tabs", width=120, command=lambda: self.load_sheets_for("ideas")).pack(side="left", padx=(0, 6))
         ctk.CTkButton(top, text="Save", width=90, command=lambda: self.save_current_spreadsheet("ideas")).pack(side="left", padx=(0, 6))
@@ -711,14 +1109,12 @@ class ModernKeywordPlannerApp(ctk.CTk):
 
         self.ideas_input_option = self.add_option_grid(grid, "Input Sheet", self.ideas_vars["input_sheet"], ["Load sheets first"], 0, 0)
         self.ideas_results_option = self.add_option_grid(grid, "Results Sheet (tab)", self.ideas_vars["results_sheet"], ["Load sheets first"], 0, 1)
-        self.add_option_grid(grid, "Country", self.ideas_vars["country"], list(GEO_TARGETS.keys()), 0, 2)
-        self.add_option_grid(grid, "Language", self.ideas_vars["language"], list(LANGUAGES.keys()), 0, 3)
+        self.ideas_country_option = self.add_option_grid(grid, "Country", self.ideas_vars["country"], list(TARGETING.countries), 0, 2, filterable=True)
+        self.ideas_language_option = self.add_option_grid(grid, "Language", self.ideas_vars["language"], list(TARGETING.languages), 0, 3, filterable=True)
         self.add_entry_grid(grid, "Start Row", self.ideas_vars["start"], "2", 1, 0)
         self.add_entry_grid(grid, "End Row", self.ideas_vars["end"], "Optional", 1, 1)
         self.add_entry_grid(grid, "Seed Keyword Column", self.ideas_vars["seed_col"], "C", 1, 2)
-        self.add_entry_grid(grid, "Family ID Column", self.ideas_vars["family_id_col"], "A", 1, 3)
-        self.add_entry_grid(grid, "Family Name Column", self.ideas_vars["family_name_col"], "B", 2, 0)
-        self.add_entry_grid(grid, "Max Results Per Seed", self.ideas_vars["max_results"], "100", 2, 1)
+        self.add_entry_grid(grid, "Max Results Per Seed (blank/0 = all)", self.ideas_vars["max_results"], "All", 1, 3)
 
         toggle_row = ctk.CTkFrame(workflow, fg_color="transparent")
         toggle_row.pack(fill="x", padx=18, pady=(0, 18))
@@ -729,6 +1125,16 @@ class ModernKeywordPlannerApp(ctk.CTk):
         ctk.CTkButton(actions, text="Preview", height=40, fg_color="#374151", command=self.preview_ideas).pack(side="left", padx=(0, 10))
         self.ideas_run_button = ctk.CTkButton(actions, text="Run Preview Only", height=40, command=self.run_ideas)
         self.ideas_run_button.pack(side="left")
+        self.ideas_pause_button = ctk.CTkButton(
+            actions, text="Pause", height=40, fg_color=PAUSE_BUTTON_COLOR,
+            command=self.toggle_workflow_pause, state="disabled",
+        )
+        self.ideas_pause_button.pack(side="left", padx=(10, 0))
+        self.ideas_stop_button = ctk.CTkButton(
+            actions, text="Stop", height=40, fg_color="#b91c1c",
+            command=self.request_workflow_stop, state="disabled",
+        )
+        self.ideas_stop_button.pack(side="left", padx=(10, 0))
         self.refresh_ideas_run_text()
         return frame
 
@@ -751,8 +1157,8 @@ class ModernKeywordPlannerApp(ctk.CTk):
             grid.grid_columnconfigure(col, weight=1)
 
         self.add_entry_grid(grid, "Default Spreadsheet ID", self.settings_vars["spreadsheet"], "Spreadsheet ID or URL", 0, 0, paste_button=True)
-        self.add_option_grid(grid, "Default Country", self.settings_vars["country"], list(GEO_TARGETS.keys()), 0, 1)
-        self.add_option_grid(grid, "Default Language", self.settings_vars["language"], list(LANGUAGES.keys()), 1, 0)
+        self.settings_country_option = self.add_option_grid(grid, "Default Country", self.settings_vars["country"], list(TARGETING.countries), 0, 1, filterable=True)
+        self.settings_language_option = self.add_option_grid(grid, "Default Language", self.settings_vars["language"], list(TARGETING.languages), 1, 0, filterable=True)
         self.add_entry_grid(grid, "Default Batch Size", self.settings_vars["batch"], "100", 1, 1)
         self.add_option_grid(grid, "Theme", self.settings_vars["theme"], ["Dark", "Light", "System"], 2, 0)
         ctk.CTkButton(settings_card, text="Save Settings", height=40, command=self.save_current_settings).pack(anchor="w", padx=18, pady=(0, 18))
@@ -820,7 +1226,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
         ctk.CTkLabel(frame, text=label).pack(anchor="w", pady=(0, 5))
         entry_row = ctk.CTkFrame(frame, fg_color="transparent")
         entry_row.pack(fill="x")
-        entry = ctk.CTkEntry(entry_row, textvariable=variable, placeholder_text=placeholder)
+        entry = ReliableEntry(entry_row, textvariable=variable, placeholder_text=placeholder)
         entry.pack(side="left", fill="x", expand=True)
         self.enable_entry_clipboard(entry, variable, label)
         if paste_button:
@@ -833,15 +1239,17 @@ class ModernKeywordPlannerApp(ctk.CTk):
         frame.grid(row=row, column=column, sticky="ew", padx=7, pady=8)
         return frame
 
-    def add_option_grid(self, parent, label, variable, values, row, column):
+    def add_option_grid(self, parent, label, variable, values, row, column, filterable=False):
         frame = ctk.CTkFrame(parent, fg_color="transparent")
         ctk.CTkLabel(frame, text=label).pack(anchor="w", pady=(0, 5))
-        option = ctk.CTkOptionMenu(frame, variable=variable, values=values)
+        option_class = FilterableOptionMenu if filterable else ctk.CTkOptionMenu
+        option = option_class(frame, variable=variable, values=values)
         option.pack(fill="x")
         frame.grid(row=row, column=column, sticky="ew", padx=7, pady=8)
         return option
 
     def show_page(self, name):
+        self.close_targeting_popups()
         self.current_page = name
         for page_name, frame in self.pages.items():
             frame.grid_forget()
@@ -849,6 +1257,16 @@ class ModernKeywordPlannerApp(ctk.CTk):
             self.page_buttons[page_name].configure(fg_color=color)
         self.pages[name].grid(row=0, column=0, sticky="nsew")
         self.refresh_header()
+
+    def close_targeting_popups(self):
+        for attribute in (
+            "volume_country_option", "volume_language_option",
+            "ideas_country_option", "ideas_language_option",
+            "settings_country_option", "settings_language_option",
+        ):
+            option = getattr(self, attribute, None)
+            if option is not None:
+                option._cancel_search()
 
     def handle_paste_for_field(self, target, variable, entry=None):
         try:
@@ -986,8 +1404,90 @@ class ModernKeywordPlannerApp(ctk.CTk):
     def set_progress(self, value):
         self.after(0, lambda: self.progress_bar.set(max(0, min(1, value))))
 
-    def set_running(self, running):
+    def refresh_targeting_options(self):
+        try:
+            TARGETING.refresh(get_ads_client(), get_ads_customer_id())
+            countries = list(TARGETING.countries)
+            languages = list(TARGETING.languages)
+            def apply():
+                for option in (self.volume_country_option, self.ideas_country_option, self.settings_country_option):
+                    option.configure(values=countries)
+                for option in (self.volume_language_option, self.ideas_language_option, self.settings_language_option):
+                    option.configure(values=languages)
+                self.log(f"Official Google Ads targets loaded: {len(countries)} countries, {len(languages)} languages.")
+            self.after(0, apply)
+        except Exception as error:
+            self.log("Could not refresh official Google Ads targets. Using the previously cached list.")
+            self.log_error(error, area="ads")
+
+    def _set_request_status(self, text):
+        self.request_status_label.configure(text=text)
+
+    def _tick_request_timer(self):
+        if self._request_started is None:
+            return
+        elapsed = int(time.monotonic() - self._request_started)
+        context = f" — {self._request_context}" if self._request_context else ""
+        self._set_request_status(
+            f"Google Ads request{context}: {elapsed // 60:02d}:{elapsed % 60:02d} elapsed"
+        )
+        self._request_timer_job = self.after(1000, self._tick_request_timer)
+
+    def ads_request_event(self, event, context=""):
+        def apply():
+            state = event["state"]
+            if state == "request":
+                if self._request_timer_job:
+                    self.after_cancel(self._request_timer_job)
+                self._request_started = time.monotonic()
+                self._request_context = context
+                attempt = event["attempt"]
+                prefix = f"Retrying {context} — " if attempt > 1 else ""
+                self._set_request_status(
+                    f"{prefix}attempt {attempt}/{event['max_attempts']}"
+                )
+                self.log(
+                    f"{context} | Attempt: {attempt}/{event['max_attempts']} | Status: waiting for Google Ads"
+                )
+                self._request_timer_job = self.after(1000, self._tick_request_timer)
+            elif state == "backoff":
+                self._request_started = None
+                self._request_context = ""
+                if self._request_timer_job:
+                    self.after_cancel(self._request_timer_job)
+                    self._request_timer_job = None
+                code = format_runtime_google_ads_diagnostic(
+                    event["error"], "Generate Keyword Ideas", get_ads_customer_id(), "", get_google_ads_config_source()
+                ).split("Technical error code: ", 1)[-1].splitlines()[0]
+                self.log(f"Temporary Google Ads failure: {code}. Retry {event['attempt']}/{event['max_attempts']}.")
+            elif state == "countdown":
+                self._set_request_status(
+                    f"Retry {event['attempt']}/{event['max_attempts']} in {event['remaining']}s..."
+                )
+            elif state == "paused":
+                self.reset_request_status("Paused by user")
+                self.log("Workflow paused during retry wait.")
+            elif state == "resumed":
+                self._set_request_status("Resuming retry wait...")
+                self.log("Workflow retry wait resumed.")
+            else:
+                if state == "success":
+                    elapsed = int(event.get("elapsed", 0))
+                    self.log(f"{context} | Elapsed: {elapsed // 60:02d}:{elapsed % 60:02d} | Status: completed")
+                    if self.workflow_cancellation.is_cancelled():
+                        self._set_request_status("Stopping...")
+                        return
+                self._request_started = None
+                self._request_context = ""
+                if self._request_timer_job:
+                    self.after_cancel(self._request_timer_job)
+                    self._request_timer_job = None
+                self._set_request_status("")
+        self.after(0, apply)
+
+    def set_running(self, running, cancellable=False):
         self.is_running = running
+        self.current_task_cancellable = bool(running and cancellable)
         state = "disabled" if running else "normal"
         buttons = [
             self.header_test_button,
@@ -998,13 +1498,103 @@ class ModernKeywordPlannerApp(ctk.CTk):
         for button in buttons:
             button.configure(state=state)
 
-    def run_threaded(self, title, target):
+        stop_state = "normal" if running and cancellable else "disabled"
+        for button in (self.volume_stop_button, self.ideas_stop_button):
+            button.configure(state=stop_state, text="Stop")
+        pause_state = "normal" if running and cancellable else "disabled"
+        for button in (self.volume_pause_button, self.ideas_pause_button):
+            button.configure(
+                state=pause_state, text="Pause", fg_color=PAUSE_BUTTON_COLOR
+            )
+
+    def toggle_workflow_pause(self):
+        if not self.is_running or not self.current_task_cancellable:
+            return
+        if self.workflow_cancellation.is_paused():
+            self.workflow_cancellation.resume()
+            self.log("Continue requested by user.")
+            self._set_request_status("Resuming...")
+            for button in (self.volume_pause_button, self.ideas_pause_button):
+                button.configure(text="Pause", fg_color=PAUSE_BUTTON_COLOR)
+        else:
+            self.workflow_cancellation.request_pause()
+            self.log("Pause requested by user.")
+            if self._request_started is not None:
+                self.log("Pausing after current Google Ads request finishes safely...")
+                self._set_request_status("Pausing — waiting for current request...")
+            else:
+                self._set_request_status("Pausing after current safe operation...")
+            for button in (self.volume_pause_button, self.ideas_pause_button):
+                button.configure(text="Continue", fg_color=CONTINUE_BUTTON_COLOR)
+
+    def workflow_checkpoint(self, pause_details=None, resume_details=None):
+        self.workflow_cancellation.checkpoint(
+            on_paused=lambda: self._workflow_paused(pause_details),
+            on_resumed=lambda: self._workflow_resumed(resume_details),
+        )
+
+    def _workflow_paused(self, details=None):
+        self.after(0, lambda: self.reset_request_status("Paused by user"))
+        self.log("Workflow paused.")
+        if details:
+            for line in details:
+                self.log(line)
+
+    def _workflow_resumed(self, details=None):
+        self.after(0, lambda: self._set_request_status("Resuming..."))
+        self.log("Workflow resumed.")
+        if details:
+            for line in details:
+                self.log(line)
+
+    def request_workflow_stop(self):
+        if not self.is_running or not self.current_task_cancellable:
+            return
+        self.workflow_cancellation.request()
+        self.log("Stop requested by user.")
+        if self._request_started is not None:
+            self.log("Waiting for current Google Ads request to finish safely...")
+            self._set_request_status("Stop requested — waiting for current Google Ads request...")
+        else:
+            self._set_request_status("Stopping...")
+        for button in (self.volume_stop_button, self.ideas_stop_button):
+            button.configure(state="disabled", text="Stopping...")
+        for button in (self.volume_pause_button, self.ideas_pause_button):
+            button.configure(state="disabled")
+
+    def reset_request_status(self, text=""):
+        self._request_started = None
+        self._request_context = ""
+        if self._request_timer_job:
+            self.after_cancel(self._request_timer_job)
+            self._request_timer_job = None
+        self._set_request_status(text)
+
+    def on_window_close(self):
+        if self.is_running:
+            self.close_requested = True
+            self.request_workflow_stop()
+            self.after(100, self._finish_window_close)
+        else:
+            self.destroy()
+
+    def _finish_window_close(self):
+        if self.worker_thread is not None and self.worker_thread.is_alive():
+            self.after(100, self._finish_window_close)
+        else:
+            self.destroy()
+
+    def run_threaded(self, title, target, cancellable=False):
         if self.is_running:
             self.log("Another task is already running. Please wait until it finishes.")
             return
 
+        self.workflow_cancellation.reset()
+        self.set_running(True, cancellable=cancellable)
+        if cancellable:
+            self.reset_request_status("")
+
         def worker():
-            self.after(0, lambda: self.set_running(True))
             self.log(title)
             try:
                 target()
@@ -1012,10 +1602,11 @@ class ModernKeywordPlannerApp(ctk.CTk):
                 self.log_error(error)
                 self.last_run_status = "Failed"
             finally:
-                self.after(0, lambda: self.set_running(False))
+                self.after(0, lambda: self.set_running(False, cancellable=False))
                 self.after(0, self.refresh_header)
 
-        threading.Thread(target=worker, daemon=True).start()
+        self.worker_thread = threading.Thread(target=worker, daemon=True)
+        self.worker_thread.start()
 
     @property
     def progress_bar(self):
@@ -1149,7 +1740,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
                 self.sheet_names = names
                 self.sheet_status = "Connected"
                 self.last_run_status = "Loaded sheets"
-                self.after(0, lambda: self.apply_sheet_names(target, names))
+                self.after(0, lambda: self.apply_sheet_names(target, names, spreadsheet_id))
                 self.update_spreadsheet_display(target, reference, name=spreadsheet.title)
                 self.log(f"Selected spreadsheet: {spreadsheet.title}")
                 self.log(f"Spreadsheet URL: {reference['url']}")
@@ -1173,8 +1764,22 @@ class ModernKeywordPlannerApp(ctk.CTk):
 
         self.run_threaded("Loading sheet tabs...", task)
 
-    def apply_sheet_names(self, target, names):
+    def invalidate_sheet_tabs(self, target):
+        self.sheet_names_by_target[target] = []
+        self.loaded_spreadsheet_ids[target] = ""
+        if target == "volume" and hasattr(self, "volume_sheet_option"):
+            self.volume_sheet_option.configure(values=["Load sheets first"])
+            self.volume_vars["sheet"].set("")
+        elif target == "ideas" and hasattr(self, "ideas_input_option"):
+            self.ideas_input_option.configure(values=["Load sheets first"])
+            self.ideas_results_option.configure(values=["Load sheets first"])
+            self.ideas_vars["input_sheet"].set("")
+            self.ideas_vars["results_sheet"].set("")
+
+    def apply_sheet_names(self, target, names, spreadsheet_id=""):
         safe_names = names or ["No sheets found"]
+        self.sheet_names_by_target[target] = list(names)
+        self.loaded_spreadsheet_ids[target] = spreadsheet_id
         if target == "volume":
             self.volume_sheet_option.configure(values=safe_names)
             if names:
@@ -1188,8 +1793,9 @@ class ModernKeywordPlannerApp(ctk.CTk):
         self.refresh_header()
 
     def apply_sheet_names_everywhere(self, names):
-        self.apply_sheet_names("volume", names)
-        self.apply_sheet_names("ideas", names)
+        spreadsheet_id = parse_spreadsheet_id(self.active_spreadsheet_text())
+        self.apply_sheet_names("volume", names, spreadsheet_id)
+        self.apply_sheet_names("ideas", names, spreadsheet_id)
 
     def test_connections(self):
         try:
@@ -1348,9 +1954,14 @@ class ModernKeywordPlannerApp(ctk.CTk):
 
     def validate_common_sheet(self, vars_dict, sheet_key):
         spreadsheet_id = parse_spreadsheet_id(vars_dict["spreadsheet"].get())
-        sheet_name = vars_dict[sheet_key].get().strip()
+        sheet_name = vars_dict[sheet_key].get()
         if not sheet_name or sheet_name in {"Load sheets first", "No sheets found"}:
             raise ValueError("No sheet selected. Click Load Sheets and choose a sheet.")
+        target = "volume" if vars_dict is self.volume_vars else "ideas"
+        if self.loaded_spreadsheet_ids[target] != spreadsheet_id:
+            raise ValueError("The spreadsheet changed. Click Load Tabs before running.")
+        if sheet_name not in self.sheet_names_by_target[target]:
+            raise ValueError("The selected tab is not in the currently loaded spreadsheet. Click Load Tabs.")
         return spreadsheet_id, sheet_name
 
     def validate_volume_inputs(self):
@@ -1376,6 +1987,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
             "language": self.volume_vars["language"].get(),
             "start_row": start_row,
             "end_row": effective_end,
+            "end_row_was_blank": end_row is None,
             "pairs": pairs,
             "batch_size": batch_size,
             "skip_existing": self.volume_vars["skip_existing"].get(),
@@ -1388,6 +2000,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
         blank_keywords = 0
         skipped_existing = 0
         targets = []
+        observed_row_count = 0
 
         for keyword_col, volume_col in inputs["pairs"]:
             keyword_values = worksheet.get(
@@ -1395,6 +2008,9 @@ class ModernKeywordPlannerApp(ctk.CTk):
             )
             volume_values = worksheet.get(
                 f"{volume_col}{inputs['start_row']}:{volume_col}{inputs['end_row']}"
+            )
+            observed_row_count = max(
+                observed_row_count, len(keyword_values), len(volume_values)
             )
 
             for index in range(scanned_rows):
@@ -1420,6 +2036,11 @@ class ModernKeywordPlannerApp(ctk.CTk):
             "blank_keywords": blank_keywords,
             "skipped_existing": skipped_existing,
             "targets": targets,
+            "actual_end_row": (
+                inputs["start_row"] + observed_row_count - 1
+                if inputs.get("end_row_was_blank") and observed_row_count
+                else inputs["end_row"]
+            ),
         }
 
     def preview_volume(self):
@@ -1433,12 +2054,16 @@ class ModernKeywordPlannerApp(ctk.CTk):
             try:
                 self.set_progress(0.2)
                 spreadsheet = get_sheet_client().open_by_key(inputs["spreadsheet_id"])
-                worksheet = spreadsheet.worksheet(inputs["sheet_name"])
+                worksheet = resolve_worksheet(spreadsheet, inputs["sheet_name"])
                 report = self.collect_volume_targets(worksheet, inputs)
                 self.last_selected_sheet = inputs["sheet_name"]
                 self.last_run_status = "Previewed volume fill"
                 self.log_volume_preview(report)
                 self.set_progress(1)
+                self.log(completed_range_log(
+                    inputs["start_row"], report["actual_end_row"],
+                    len(report["targets"]), "Items",
+                ))
             except Exception as error:
                 self.log_error(error, area="sheets")
                 self.set_progress(0)
@@ -1472,15 +2097,22 @@ class ModernKeywordPlannerApp(ctk.CTk):
 
         def task():
             keyword_planner_request = False
+            report = None
+            targets = []
+            volume_write_completed = False
             try:
+                self.workflow_checkpoint()
                 self.set_progress(0.05)
                 spreadsheet = get_sheet_client().open_by_key(inputs["spreadsheet_id"])
-                worksheet = spreadsheet.worksheet(inputs["sheet_name"])
+                worksheet = resolve_worksheet(spreadsheet, inputs["sheet_name"])
                 report = self.collect_volume_targets(worksheet, inputs)
                 targets = report["targets"]
                 self.log_volume_preview(report)
                 if not targets:
                     self.last_run_status = "No volume targets"
+                    self.log(completed_range_log(
+                        inputs["start_row"], report["actual_end_row"], 0, "Items"
+                    ))
                     return
 
                 unique_keywords = []
@@ -1496,29 +2128,66 @@ class ModernKeywordPlannerApp(ctk.CTk):
                     self.last_updated_cells = "0"
                     self.log("Dry Run is ON. No cells were written.")
                     self.set_progress(1)
+                    self.log(completed_range_log(
+                        inputs["start_row"], report["actual_end_row"],
+                        len(targets), "Items",
+                    ))
                     return
 
+                self.workflow_checkpoint()
                 ads_client = get_ads_client()
                 metrics = {}
                 batches = list(chunk_list(unique_keywords, inputs["batch_size"]))
                 for index, batch in enumerate(batches, start=1):
+                    self.workflow_checkpoint(
+                        pause_details=[
+                            f"Completed batches: {index - 1}",
+                            f"Remaining batches: {len(batches) - index + 1}",
+                        ],
+                        resume_details=[f"Resuming from batch {index}/{len(batches)}..."],
+                    )
                     self.log(f"Fetching batch {index} of {len(batches)}. Keywords: {len(batch)}")
                     keyword_planner_request = True
-                    metrics.update(get_historical_metrics(ads_client, batch, inputs["country"], inputs["language"]))
+                    context = f"batch {index}/{len(batches)}"
+                    metrics.update(get_historical_metrics(
+                        ads_client, batch, inputs["country"], inputs["language"],
+                        event_callback=lambda event, text=context: self.ads_request_event(event, text),
+                        cancel_event=self.workflow_cancellation.event,
+                        workflow_control=self.workflow_cancellation,
+                    ))
                     keyword_planner_request = False
+                    self.workflow_checkpoint()
                     self.set_progress(0.15 + 0.65 * (index / max(1, len(batches))))
 
+                self.workflow_checkpoint()
                 updates = []
                 for item in targets:
                     volume = metrics.get(normalize_keyword(item["keyword"]), inputs["no_data"])
                     updates.append({"range": item["cell"], "values": [[volume]]})
 
+                self.workflow_checkpoint()
                 worksheet.batch_update(updates, value_input_option="USER_ENTERED")
+                volume_write_completed = True
+                self.workflow_checkpoint()
                 self.last_run_status = "Volume fill completed"
                 self.last_updated_cells = str(len(updates))
                 self.last_selected_sheet = inputs["sheet_name"]
                 self.log(f"Done. Updated cells: {len(updates)}")
                 self.set_progress(1)
+                self.log(completed_range_log(
+                    inputs["start_row"], report["actual_end_row"],
+                    len(targets), "Items",
+                ))
+            except WorkflowCancelled:
+                self.last_run_status = "CANCELLED"
+                self.log("Fill Search Volume stopped by user.")
+                self.reset_request_status("Stopped by user")
+                self.set_progress(0)
+                self.log(stopped_range_log(
+                    inputs["start_row"],
+                    report["actual_end_row"] if volume_write_completed else None,
+                    len(targets) if volume_write_completed else 0, "Items",
+                ))
             except Exception as error:
                 area = "ads" if "ads_client" in locals() else "sheets"
                 self.last_run_status = "Failed"
@@ -1528,29 +2197,22 @@ class ModernKeywordPlannerApp(ctk.CTk):
                     self.log_error(error, area=area)
                 self.set_progress(0)
 
-        self.run_threaded("Running direct range volume fill...", task)
+        self.run_threaded("Running direct range volume fill...", task, cancellable=True)
 
     def validate_ideas_inputs(self):
         spreadsheet_id, input_sheet = self.validate_common_sheet(self.ideas_vars, "input_sheet")
-        results_sheet = self.ideas_vars["results_sheet"].get().strip()
+        results_sheet = self.ideas_vars["results_sheet"].get()
         if not results_sheet or results_sheet in {"Load sheets first", "No sheets found"}:
             raise ValueError("No results sheet selected. Click Load Sheets and choose a results sheet.")
+        if results_sheet not in self.sheet_names_by_target["ideas"]:
+            raise ValueError("The selected results tab is not in the currently loaded spreadsheet. Click Load Tabs.")
 
         start_row, end_row = validate_rows(self.ideas_vars["start"].get(), self.ideas_vars["end"].get())
-        for label, key in [
-            ("Seed Keyword Column", "seed_col"),
-            ("Family ID Column", "family_id_col"),
-            ("Family Name Column", "family_name_col"),
-        ]:
+        for label, key in [("Seed Keyword Column", "seed_col")]:
             if not column_letter_is_valid(self.ideas_vars[key].get()):
                 raise ValueError(f"{label} must be a column letter, like A or C.")
 
-        try:
-            max_results = int(self.ideas_vars["max_results"].get().strip())
-        except ValueError as exc:
-            raise ValueError("Max Results Per Seed must be a number.") from exc
-        if max_results < 1:
-            raise ValueError("Max Results Per Seed must be at least 1.")
+        max_results = parse_optional_max_results(self.ideas_vars["max_results"].get())
 
         return {
             "spreadsheet_id": spreadsheet_id,
@@ -1561,8 +2223,6 @@ class ModernKeywordPlannerApp(ctk.CTk):
             "start_row": start_row,
             "end_row": end_row,
             "seed_col": self.ideas_vars["seed_col"].get().strip().upper(),
-            "family_id_col": self.ideas_vars["family_id_col"].get().strip().upper(),
-            "family_name_col": self.ideas_vars["family_name_col"].get().strip().upper(),
             "max_results": max_results,
             "dry_run": self.ideas_vars["dry_run"].get(),
         }
@@ -1570,8 +2230,6 @@ class ModernKeywordPlannerApp(ctk.CTk):
     def collect_seed_rows(self, worksheet, inputs):
         values = worksheet.get_all_values()
         seed_index = column_to_index(inputs["seed_col"])
-        family_id_index = column_to_index(inputs["family_id_col"])
-        family_name_index = column_to_index(inputs["family_name_col"])
         end_row = inputs["end_row"] or len(values)
 
         seeds = []
@@ -1584,13 +2242,14 @@ class ModernKeywordPlannerApp(ctk.CTk):
             if not seed:
                 blank_seeds += 1
                 continue
-            seeds.append({
-                "seed": seed,
-                "family_id": str(row[family_id_index]).strip() if family_id_index < len(row) else "",
-                "family_name": str(row[family_name_index]).strip() if family_name_index < len(row) else "",
-            })
+            seeds.append({"seed": seed, "source_row": row_number})
 
-        return {"scanned": scanned, "blank_seeds": blank_seeds, "seeds": seeds}
+        return {
+            "scanned": scanned,
+            "blank_seeds": blank_seeds,
+            "seeds": seeds,
+            "actual_end_row": end_row,
+        }
 
     def preview_ideas(self):
         try:
@@ -1603,7 +2262,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
             try:
                 self.set_progress(0.2)
                 spreadsheet = get_sheet_client().open_by_key(inputs["spreadsheet_id"])
-                worksheet = spreadsheet.worksheet(inputs["input_sheet"])
+                worksheet = resolve_worksheet(spreadsheet, inputs["input_sheet"])
                 report = self.collect_seed_rows(worksheet, inputs)
                 self.last_selected_sheet = inputs["input_sheet"]
                 self.last_run_status = "Previewed keyword ideas"
@@ -1614,6 +2273,10 @@ class ModernKeywordPlannerApp(ctk.CTk):
                 for item in report["seeds"][:10]:
                     self.log(f"- {item['seed']}")
                 self.set_progress(1)
+                self.log(completed_range_log(
+                    inputs["start_row"], report["actual_end_row"],
+                    len(report["seeds"]), "Seeds",
+                ))
             except Exception as error:
                 self.log_error(error, area="sheets")
                 self.set_progress(0)
@@ -1638,66 +2301,147 @@ class ModernKeywordPlannerApp(ctk.CTk):
 
         def task():
             keyword_planner_request = False
+            rows_written = 0
+            successful_seeds = []
+            failed_seeds = []
+            completed_seed_items = []
+            seeds = []
+            report = None
             try:
+                self.workflow_checkpoint()
                 self.set_progress(0.05)
                 spreadsheet = get_sheet_client().open_by_key(inputs["spreadsheet_id"])
-                input_sheet = spreadsheet.worksheet(inputs["input_sheet"])
-                results_sheet = spreadsheet.worksheet(inputs["results_sheet"])
+                input_sheet = resolve_worksheet(spreadsheet, inputs["input_sheet"])
+                results_sheet = resolve_worksheet(spreadsheet, inputs["results_sheet"])
                 report = self.collect_seed_rows(input_sheet, inputs)
                 seeds = report["seeds"]
                 self.log(f"Selected seed count: {len(seeds)}")
+                self.log(
+                    "Max Results Per Seed: "
+                    + ("ALL" if inputs["max_results"] is None else str(inputs["max_results"]))
+                )
                 if not seeds:
                     self.last_run_status = "No seeds found"
+                    self.log(completed_range_log(
+                        inputs["start_row"], report["actual_end_row"], 0, "Seeds"
+                    ))
                     return
                 if inputs["dry_run"]:
                     self.last_run_status = "Dry run completed"
                     self.log("Dry Run is ON. No keyword ideas were written.")
                     self.set_progress(1)
+                    self.log(completed_range_log(
+                        inputs["start_row"], report["actual_end_row"],
+                        len(seeds), "Seeds",
+                    ))
                     return
 
                 ads_client = get_ads_client()
                 run_id = str(uuid.uuid4())[:8]
-                output_rows = []
+                self.workflow_checkpoint()
+                existing = results_sheet.row_values(1)
+                if not existing:
+                    self.workflow_checkpoint()
+                    results_sheet.append_row(RESULT_HEADERS, value_input_option="USER_ENTERED")
+                    existing = RESULT_HEADERS
+                else:
+                    adapt_result_row_for_headers([], existing)
                 for index, item in enumerate(seeds, start=1):
-                    self.log(f"Fetching ideas for seed {index} of {len(seeds)}: {item['seed']}")
-                    keyword_planner_request = True
-                    ideas = get_keyword_ideas(
-                        ads_client,
-                        item["seed"],
-                        inputs["country"],
-                        inputs["language"],
-                        inputs["max_results"],
+                    self.workflow_checkpoint(
+                        pause_details=[
+                            f"Completed seeds: {len(successful_seeds)}",
+                            f"Remaining seeds: {len(seeds) - index + 1}",
+                            f"Rows written so far: {rows_written}",
+                        ],
+                        resume_details=[f"Resuming workflow from seed {index}/{len(seeds)}..."],
                     )
-                    keyword_planner_request = False
-                    for idea in ideas:
-                        output_rows.append([
-                            run_id,
-                            item["family_id"],
-                            item["family_name"],
+                    self.log(f"Fetching ideas for seed {index} of {len(seeds)}: {item['seed']}")
+                    try:
+                        keyword_planner_request = True
+                        context = f"seed {index}/{len(seeds)}"
+                        ideas = get_keyword_ideas(
+                            ads_client,
                             item["seed"],
-                            idea["keyword"],
-                            idea["avg_monthly_searches"],
-                            idea["competition"],
-                            idea["competition_index"],
-                            idea["low_top_page_bid"],
-                            idea["high_top_page_bid"],
                             inputs["country"],
                             inputs["language"],
-                            now_text(),
-                        ])
+                            inputs["max_results"],
+                            event_callback=lambda event, text=context: self.ads_request_event(event, text),
+                            cancel_event=self.workflow_cancellation.event,
+                            workflow_control=self.workflow_cancellation,
+                        )
+                        keyword_planner_request = False
+                        self.workflow_checkpoint()
+                        pulled_at = now_text()
+                        seed_rows = [adapt_result_row_for_headers(
+                            result_row_values(
+                                run_id, item["seed"], idea, inputs["country"],
+                                inputs["language"], pulled_at,
+                            ),
+                            existing,
+                        ) for idea in ideas]
+                        if seed_rows:
+                            self.workflow_checkpoint()
+                            results_sheet.append_rows(seed_rows, value_input_option="USER_ENTERED")
+                            self.workflow_checkpoint()
+                        rows_written += len(seed_rows)
+                        successful_seeds.append(item["seed"])
+                        completed_seed_items.append(item)
+                        self.log(
+                            f"Seed {index}/{len(seeds)} completed — {len(seed_rows)} rows"
+                        )
+                    except WorkflowCancelled:
+                        raise
+                    except Exception as error:
+                        keyword_planner_request = False
+                        failed_seeds.append(item["seed"])
+                        completed_seed_items.append(item)
+                        self.log(f"Seed failed after retries: {item['seed']}. Continuing remaining seeds...")
+                        self.log_keyword_planner_error(error, "Generate Keyword Ideas", ads_client)
                     self.set_progress(0.1 + 0.75 * (index / max(1, len(seeds))))
 
-                if output_rows:
-                    existing = results_sheet.row_values(1)
-                    if not existing:
-                        results_sheet.append_row(RESULT_HEADERS, value_input_option="USER_ENTERED")
-                    results_sheet.append_rows(output_rows, value_input_option="USER_ENTERED")
-
-                self.last_run_status = "Keyword ideas completed"
-                self.last_updated_cells = str(len(output_rows))
+                self.last_run_status = "Keyword ideas completed with failures" if failed_seeds else "Keyword ideas completed"
+                self.last_updated_cells = str(rows_written)
                 self.last_selected_sheet = inputs["input_sheet"]
-                self.log(f"Done. Keyword idea rows written: {len(output_rows)}")
+                self.log("Keyword Ideas completed")
+                self.log(f"Seeds total: {len(seeds)}")
+                self.log(f"Successful: {len(successful_seeds)}")
+                self.log(f"Failed: {len(failed_seeds)}")
+                self.log(f"Rows written: {rows_written}")
+                if failed_seeds:
+                    self.log("Failed seeds:")
+                    for seed in failed_seeds:
+                        self.log(f"- {seed}")
+                self.failed_idea_seeds = list(failed_seeds)
+                self.failed_ideas_inputs = dict(inputs) if failed_seeds else None
                 self.set_progress(1)
+                if failed_seeds:
+                    self.log(visited_range_log(
+                        inputs["start_row"], report["actual_end_row"],
+                        len(successful_seeds), len(failed_seeds),
+                    ))
+                else:
+                    self.log(completed_range_log(
+                        inputs["start_row"], report["actual_end_row"],
+                        len(successful_seeds), "Seeds",
+                    ))
+            except WorkflowCancelled:
+                skipped = max(0, len(seeds) - len(successful_seeds) - len(failed_seeds))
+                self.last_run_status = "CANCELLED"
+                self.last_updated_cells = str(rows_written)
+                self.log("Keyword Ideas stopped by user.")
+                self.log(f"Seeds total: {len(seeds)}")
+                self.log(f"Completed: {len(successful_seeds)}")
+                self.log(f"Failed: {len(failed_seeds)}")
+                self.log(f"Skipped after stop: {skipped}")
+                self.log(f"Rows written: {rows_written}")
+                self.reset_request_status("Stopped by user")
+                self.set_progress(0)
+                self.log(stopped_range_log(
+                    inputs["start_row"],
+                    completed_seed_items[-1]["source_row"]
+                    if completed_seed_items else None,
+                    len(successful_seeds), "Seeds",
+                ))
             except Exception as error:
                 area = "ads" if "ads_client" in locals() else "sheets"
                 self.last_run_status = "Failed"
@@ -1707,7 +2451,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
                     self.log_error(error, area=area)
                 self.set_progress(0)
 
-        self.run_threaded("Running keyword ideas generation...", task)
+        self.run_threaded("Running keyword ideas generation...", task, cancellable=True)
 
     def refresh_volume_run_text(self):
         if self.volume_vars["dry_run"].get():
@@ -1729,6 +2473,7 @@ class ModernKeywordPlannerApp(ctk.CTk):
                 "country": self.settings_vars["country"].get(),
                 "language": self.settings_vars["language"].get(),
                 "batch_size": self.settings_vars["batch"].get().strip(),
+                "max_results": self.ideas_vars["max_results"].get().strip(),
                 "theme": self.settings_vars["theme"].get(),
                 "setup_complete": bool(self.settings.get("setup_complete", False)),
                 "recent_spreadsheets": self.settings.get("recent_spreadsheets", []),

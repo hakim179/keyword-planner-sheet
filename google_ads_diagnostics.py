@@ -4,6 +4,11 @@ import re
 
 
 DIAGNOSTICS = {
+    "transient": (
+        "Google Ads had a temporary timeout or service interruption.",
+        "The application will retry automatically. Try again later if all retries fail.",
+        False,
+    ),
     "authorization_expired": (
         "Your Google Ads authorization expired or is invalid.",
         "Click Reconnect Google Ads Account and authorize again.",
@@ -107,6 +112,7 @@ def classify_google_ads_error(error, stage=None):
     text = _classification_text(error, codes)
 
     rules = (
+        ("transient", ("deadline_exceeded", "service_unavailable", "temporarily unavailable", "connection reset", "internal_error")),
         ("config", ("filenotfounderror", "missingoauthclientcredentials", "config_missing", "required field")),
         ("authorization_expired", ("invalid_grant", "refresherror", "oauth_token_invalid", "token has been expired", "token has been revoked")),
         ("oauth_client", ("invalid_client", "unauthorized_client", "client authentication failed")),

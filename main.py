@@ -14,9 +14,11 @@ from config import (
     RESULTS_SHEET,
     LOGS_SHEET,
     CUSTOMER_ID,
-    GEO_TARGETS,
-    LANGUAGES,
 )
+from google_ads_resilience import call_with_retry
+from google_ads_targeting import TARGETING
+from google_sheets_tabs import resolve_worksheet
+from workflow_inputs import parse_optional_max_results
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -49,8 +51,8 @@ def micros_to_currency(value):
 def get_keyword_ideas(client, seed_keyword, country, language, max_results):
     keyword_plan_idea_service = client.get_service("KeywordPlanIdeaService")
 
-    geo_target = GEO_TARGETS.get(country, GEO_TARGETS["Egypt"])
-    language_constant = LANGUAGES.get(language, LANGUAGES["Arabic"])
+    geo_target = TARGETING.resolve_country(country)
+    language_constant = TARGETING.resolve_language(language)
 
     request = client.get_type("GenerateKeywordIdeasRequest")
     request.customer_id = CUSTOMER_ID
@@ -60,7 +62,11 @@ def get_keyword_ideas(client, seed_keyword, country, language, max_results):
     request.keyword_plan_network = client.enums.KeywordPlanNetworkEnum.GOOGLE_SEARCH
     request.keyword_seed.keywords.append(seed_keyword)
 
-    response = keyword_plan_idea_service.generate_keyword_ideas(request=request)
+    response = call_with_retry(
+        lambda timeout: keyword_plan_idea_service.generate_keyword_ideas(
+            request=request, timeout=timeout
+        )
+    )
 
     ideas = []
 
@@ -76,7 +82,7 @@ def get_keyword_ideas(client, seed_keyword, country, language, max_results):
             "high_top_page_bid": micros_to_currency(metrics.high_top_of_page_bid_micros),
         })
 
-        if len(ideas) >= max_results:
+        if max_results is not None and len(ideas) >= max_results:
             break
 
     return ideas
@@ -96,9 +102,9 @@ def main():
 
         spreadsheet = sheet_client.open(SPREADSHEET_NAME)
 
-        input_sheet = spreadsheet.worksheet(INPUT_SHEET)
-        results_sheet = spreadsheet.worksheet(RESULTS_SHEET)
-        logs_sheet = spreadsheet.worksheet(LOGS_SHEET)
+        input_sheet = resolve_worksheet(spreadsheet, INPUT_SHEET)
+        results_sheet = resolve_worksheet(spreadsheet, RESULTS_SHEET)
+        logs_sheet = resolve_worksheet(spreadsheet, LOGS_SHEET)
 
         input_rows = input_sheet.get_all_records()
 
@@ -112,16 +118,11 @@ def main():
             if status != "READY":
                 continue
 
-            family_id = row.get("family_id", "")
-            family_name = row.get("family_name", "")
             seed_keyword = row.get("seed_keyword", "")
             country = row.get("country", "Egypt")
             language = row.get("language", "Arabic")
 
-            try:
-                max_results = int(row.get("max_results", 50))
-            except ValueError:
-                max_results = 50
+            max_results = parse_optional_max_results(row.get("max_results", ""))
 
             if not seed_keyword:
                 input_sheet.update_cell(row_index, 8, "ERROR: EMPTY SEED")
@@ -141,8 +142,6 @@ def main():
                 for idea in ideas:
                     output_rows.append([
                         run_id,
-                        family_id,
-                        family_name,
                         seed_keyword,
                         idea["keyword"],
                         idea["avg_monthly_searches"],
@@ -208,7 +207,7 @@ def main():
         try:
             sheet_client = get_sheet_client()
             spreadsheet = sheet_client.open(SPREADSHEET_NAME)
-            logs_sheet = spreadsheet.worksheet(LOGS_SHEET)
+            logs_sheet = resolve_worksheet(spreadsheet, LOGS_SHEET)
 
             logs_sheet.append_row([
                 run_id,
